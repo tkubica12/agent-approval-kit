@@ -142,6 +142,12 @@ class Standalone(unittest.TestCase):
             altered["context"][field] = "other"
             with self.assertRaises(Unavailable):
                 verify_proof(ORIGIN, altered, proof, anchor)
+        altered = copy.deepcopy(evaluation)
+        altered["context"]["authorization_details"][0]["parameters"]["count"] = 4
+        with self.assertRaises(Unavailable):
+            verify_proof(ORIGIN, altered, proof, anchor)
+        with self.assertRaises(Unavailable):
+            verify_proof(ORIGIN, evaluation, {}, anchor)
         for param in ({"uv": False}, {"origin": "https://other.example.org"}, {"rp": "example.org"}):
             with self.assertRaises(Unavailable):
                 verify_proof(ORIGIN, evaluation, dict(proof, assertion=self.auth.credential(challenge, **param)), anchor)
@@ -149,12 +155,26 @@ class Standalone(unittest.TestCase):
             self.client.claim("other", key, **OPTIONS)
         self.approve(request)
         fake = Authenticator()
+        fake.id = self.auth.id
         forged = fake.credential(challenge)
         with patch.object(self.client, "_call", side_effect=[
             self._call_task(key), {"decision": True, "context": {"proof": dict(nonce=nonce, assertion=forged),
                                                                  "credential": fake.credential(challenge, register=True)}}
         ]), self.assertRaises(Unavailable):
             self.claim(request)
+
+    def test_revoked_policy_and_pending_backoff(self):
+        self.enroll()
+        request = self.prepare()
+        self.assertEqual(self.claim(request), ("pending", None))
+        with self.assertRaises(SlowDown):
+            self.claim(request)
+        self.approve(request)
+        self.config["apps"]["warehouse"]["resources"][0]["operations"].clear()
+        self.restart()
+        with patch("time.time", return_value=time.time() + 6), self.assertRaises(Unavailable):
+            self.claim(request)
+        self.assertNotIn("status", self.trust.store.read(self.client.key))
 
     def _call_task(self, key):
         return self.client._call("/access/v1/requests/" + key)

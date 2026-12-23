@@ -3,7 +3,7 @@
 import hmac
 import secrets
 
-from flask import Blueprint, request
+from flask import Blueprint, g, request
 
 from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import (
@@ -33,15 +33,10 @@ def routes(policy, state):
 
     @api.before_request
     def authenticate():
-        from flask import g
         try:
             g.application = policy.authenticate(request.headers.get("Authorization"))
         except Unavailable:
             return {"error": "unauthorized"}, 401, {"WWW-Authenticate": "Bearer"}
-
-    def application():
-        from flask import g
-        return g.application
 
     def body():
         require(request.mimetype == "application/json")
@@ -49,7 +44,7 @@ def routes(policy, state):
 
     @api.post(EVALUATE)
     def evaluate():
-        name = application()
+        name = g.application
         evaluation = body()
         ctx = evaluation.get("context")
         require(isinstance(ctx, dict))
@@ -87,7 +82,7 @@ def routes(policy, state):
 
     @api.post(REQUESTS)
     def submit():
-        name = application()
+        name = g.application
         evaluation = body()
         denial = evaluation.pop("denial", None)
 
@@ -110,7 +105,7 @@ def routes(policy, state):
 
     @api.get(REQUESTS + "/<key>")
     def poll(key):
-        name = application()
+        name = g.application
 
         def read(data, now):
             item = data["requests"].get(key)

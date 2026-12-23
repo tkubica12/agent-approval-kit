@@ -1,0 +1,251 @@
+"""Server-side, single-use OIDC flows and a code-only owner interface."""
+
+import base64
+import hashlib
+import json
+import re
+import secrets
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from flask import Blueprint, make_response, redirect, render_template, request
+
+from approval_kit.proof import (
+    NONCE, TTL, decode, digest, encode, enrollment_nonce, loads, registered, require, timestamp,
+)
+from . import api, oidc
+from .store import charge
+
+
+def asset(name):
+    text = Path(__file__).with_name(name).read_text(encoding="utf-8")
+    checksum = base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
+    return text, "'sha256-" + checksum + "'"
+
+
+CSS, STYLE_HASH = asset("owner.css")
+JS, SCRIPT_HASH = asset("passkey.js")
+
+
+def website(policy, state, google):
+    web = Blueprint("web", __name__, template_folder="templates")
+    secure = policy.origin.startswith("https://")
+    cookie = "__Host-approval" if secure else "approval"
+    rp = urlsplit(policy.origin).hostname
+
+    def lang():
+        value = request.args.get("lang", request.cookies.get("language"))
+        return value if value in ("cs", "en") else request.accept_languages.best_match(["en", "cs"], "en")
+
+    def page(view, **values):
+        language = lang()
+        script = view in ("review", "enroll")
+        html = render_template("page.html", view=view, lang=language, t=lambda en, cs: cs if language == "cs" else en,
+                               css=CSS, js=JS if script else "", **values)
+        response = make_response(html)
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://accounts.google.com; "
+            f"style-src {STYLE_HASH}; script-src " + (SCRIPT_HASH if script else "'none'")
+        )
+        if "lang" in request.args:
+            response.set_cookie("language", language, secure=secure, httponly=True, samesite="Lax")
+        return response
+
+    @web.record_once
+    def errors(setup):
+        setup.app.extensions["approval_error"] = lambda status: (page("error", status=status), status)
+
+    def sid():
+        return request.cookies.get(cookie, "")
+
+    def move(response, value):
+        response.set_cookie(cookie, value, secure=secure, httponly=True, samesite="Lax", max_age=600)
+        return response
+
+    def apps_for(owner):
+        return sorted({key[0] for key, resource in policy.rules.items() if resource["owner"] == owner})
+
+    def session_for(data, *, post=False, ready=False):
+        session = data["sessions"].get(digest(sid()))
+        require(session and session["owner"] in policy.users)
+        require(policy.users[session["owner"]]["email"].lower() == session["email"])
+        if post:
+            require(request.form.get("csrf") == session["csrf"])
+        if "app" in session:
+            name, owner = session["app"], session["owner"]
+            require(name in apps_for(owner))
+            pin = data["pins"].get(policy.pin_key(name, owner))
+            require(pin and pin["identity"] == session["identity"] and pin["issuer"] == session["issuer"])
+            if ready:
+                require("credential" in pin and "challenge" not in session)
+        else:
+            require(not ready)
+        return session
+
+    @web.before_request
+    def check_origin():
+        if request.method == "POST":
+            require(request.headers.get("Origin") == policy.origin
+                    and request.mimetype == "application/x-www-form-urlencoded")
+
+    @web.get("/")
+    def home():
+        if not sid():
+            return page("login")
+        session = state.run(lambda data, now: session_for(data) if digest(sid()) in data["sessions"] else None)
+        if not session:
+            return page("login")
+        if "app" not in session:
+            return page("choose", session=session, apps=apps_for(session["owner"]))
+        if "challenge" in session:
+            require(time.time() < session["until"])
+            options = {
+                "challenge": session["challenge"], "rp": {"name": "Agent Approval Kit", "id": rp},
+                "user": {"id": encode(bytes.fromhex(policy.pin_key(session["app"], session["owner"]))),
+                         "name": session["email"], "displayName": session["email"] + " · " + session["app"]},
+                "pubKeyCredParams": [{"type": "public-key", "alg": alg} for alg in (-7, -257)],
+                "authenticatorSelection": {"userVerification": "required", "residentKey": "required"},
+                "attestation": "none", "timeout": 120000,
+            }
+            return page("enroll", session=session, options=options)
+        return page("code", session=session)
+
+    def start(flow):
+        flow_id = secrets.token_urlsafe(32)
+        url = google.start(flow)
+
+        def save(data, now):
+            charge(data, "login", now, 60)
+            data["sessions"].pop(digest(sid()), None)
+            data["flows"].pop(digest(sid()), None)
+            data["flows"][digest(flow_id)] = dict(flow, expires=now + TTL)
+
+        state.run(save)
+        return move(redirect(url, 303), flow_id)
+
+    @web.get("/login")
+    def login():
+        return start({})
+
+    @web.post("/choose")
+    def choose():
+        session = state.run(lambda data, now: session_for(data, post=True))
+        name = request.form.get("app")
+        require(name in apps_for(session["owner"]))
+        return start(dict(app=name, identity=session["identity"], owner=session["owner"]))
+
+    @web.get("/callback")
+    def callback():
+        def take(data, now):
+            flow = data["flows"].pop(digest(sid()), None)
+            require(flow and flow["state"] == request.args.get("state"))
+            return flow
+
+        flow = state.run(take)
+        token, claims = google.exchange(flow, request.args.get("code"))
+        owner = policy.emails.get(claims["email"])
+        identity = [claims["iss"], claims["sub"]]
+        require(owner and flow.get("identity", identity) == identity and flow.get("owner", owner) == owner)
+        user_key = "user:" + owner
+        user = dict(email=claims["email"], identity=identity)
+        require(state.run(lambda data, now: data["pins"].get(user_key, user)) == user)
+        names = apps_for(owner)
+        require(names)
+        name = flow.get("app") or (names[0] if len(names) == 1 else None)
+        session = dict(owner=owner, identity=identity, email=claims["email"], csrf=secrets.token_urlsafe(32))
+        session_id = secrets.token_urlsafe(32)
+        if name:
+            require(name in names)
+            body = dict(challenge=flow["challenge"], id_token=token)
+            if "registration" in flow:
+                body["registration"] = flow["registration"]
+            result = oidc.sync(policy.apps[name], owner, body)
+            require(isinstance(result.get("issuer"), str) and re.fullmatch(NONCE, result["issuer"]))
+            session.update(app=name, issuer=result["issuer"])
+            if "challenge" in result:
+                require("registration" not in flow and isinstance(result["challenge"], str)
+                        and re.fullmatch(NONCE, result["challenge"]) and type(result.get("expires")) is int
+                        and time.time() < result["expires"] <= time.time() + TTL + 30)
+                session.update(challenge=result["challenge"], until=result["expires"])
+            else:
+                credential = {k: result.get(k) for k in ("credential_id", "public_key")}
+                require(len(decode(credential["credential_id"])) <= 1023 and decode(credential["public_key"]))
+                if "registration" in flow:
+                    require(credential == flow["credential"] and result["issuer"] == flow["issuer"])
+                    session["enrolled"] = True
+
+        def save(data, now):
+            require(now < min(flow["expires"], claims["expires"]))
+            require(data["pins"].setdefault(user_key, user) == user)
+            if name:
+                key = policy.pin_key(name, owner)
+                pin = data["pins"].setdefault(key, dict(user, issuer=result["issuer"]))
+                require(pin["identity"] == identity and pin["issuer"] == result["issuer"] and pin["email"] == claims["email"])
+                if "challenge" in result:
+                    require("credential" not in pin)
+                else:
+                    require(pin.setdefault("credential", credential) == credential)
+            data["sessions"][digest(session_id)] = dict(session, expires=now + 600)
+
+        state.run(save)
+        return move(redirect("/", 303), session_id)
+
+    @web.post("/register")
+    def register():
+        session = state.run(lambda data, now: session_for(data, post=True))
+        require("challenge" in session and time.time() < session["until"])
+        registration = loads(request.form.get("credential", ""))
+        credential = registered(registration, session["challenge"], policy.origin)
+        binding = policy.binding(session["app"], session["owner"])
+        nonce = enrollment_nonce(binding, session["issuer"], credential, session["challenge"])
+        return start(dict(app=session["app"], identity=session["identity"], owner=session["owner"], nonce=nonce,
+                          issuer=session["issuer"], registration=registration, credential=credential,
+                          challenge=session["challenge"]))
+
+    @web.post("/review")
+    def review():
+        def lookup(data, now):
+            session = session_for(data, post=True, ready=True)
+            pin = data["pins"][policy.pin_key(session["app"], session["owner"])]
+            found = api.review(policy, data, now, session, sid(), request.form.get("code", ""))
+            return session, pin["credential"], found
+
+        session, credential, found = state.run(lookup)
+        if not found:
+            return page("code", session=session, invalid=True), 404
+        evaluation, rule, challenge = found
+        options = dict(challenge=challenge, rpId=rp, userVerification="required", timeout=120000,
+                       allowCredentials=[dict(type="public-key", id=credential["credential_id"])])
+        ctx = evaluation["context"]
+        values = ctx["authorization_details"][0]["parameters"]
+        fields = [(rule.get("labels", {}).get(k, {}).get(lang(), k), json.dumps(values[k], ensure_ascii=False))
+                  for k in rule["fields"]]
+        return page("review", session=session, options=options, title=rule["title"][lang()], evaluation=evaluation,
+                    fields=fields, expires=timestamp(ctx["expires"]))
+
+    @web.post("/deny")
+    @web.post("/approve")
+    def decision():
+        approved = request.path == "/approve"
+        assertion = loads(request.form.get("credential", "")) if approved else None
+
+        def save(data, now):
+            session = session_for(data, post=True, ready=True)
+            api.decide(policy, data, now, session, sid(), request.form.get("challenge"), assertion, approved)
+            return session
+
+        return page("done", session=state.run(save), approved=approved)
+
+    @web.post("/logout")
+    def logout():
+        def remove(data, now):
+            session_for(data, post=True)
+            del data["sessions"][digest(sid())]
+
+        state.run(remove)
+        response = redirect("/", 303)
+        response.delete_cookie(cookie, secure=secure, httponly=True, samesite="Lax")
+        return response
+
+    return web

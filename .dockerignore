@@ -1,0 +1,16 @@
+*
+!requirements-sdk.txt
+!requirements-local.txt
+!approval_kit/
+!approval_kit/*.py
+!kit/
+!kit/*.py
+!kit/*.css
+!kit/*.js
+!kit/templates/
+!kit/templates/*.html
+!LICENSE
+**/__pycache__
+**/*.pyc
+**/.env*
+**/*.db*

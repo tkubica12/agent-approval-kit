@@ -84,6 +84,7 @@ class Policy:
                 valid(resource.keys() == {"type", "id", "owner", "operations"})
                 key = name, identifier(resource["type"]), identifier(resource["id"])
                 valid(key not in self.rules and resource["owner"] in self.users)
+                valid(isinstance(resource["operations"], dict))
                 self.rules[key] = resource
                 for op, rule in resource["operations"].items():
                     identifier(op)

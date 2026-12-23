@@ -1,0 +1,36 @@
+{
+  "users": {
+    "owner": {"email": "owner@example.org"}
+  },
+  "apps": {
+    "warehouse": {
+      "audience": "inventory",
+      "entra": {
+        "tenant_id": "00000000-0000-0000-0000-000000000001",
+        "audience": "00000000-0000-0000-0000-000000000002",
+        "client_id": "00000000-0000-0000-0000-000000000003",
+        "object_id": "00000000-0000-0000-0000-000000000004"
+      },
+      "enrollment_url": "https://inventory.example.org/enroll",
+      "enrollment_resource": "api://00000000-0000-0000-0000-000000000005",
+      "resources": [
+        {
+          "type": "warehouse",
+          "id": "east",
+          "owner": "owner",
+          "operations": {
+            "reserve": {
+              "purpose": "stock",
+              "title": {"en": "Reserve stock", "cs": "Rezervace zásob"},
+              "fields": {"sku": "str", "count": "int"},
+              "labels": {
+                "sku": {"en": "Product code", "cs": "Kód produktu"},
+                "count": {"en": "Quantity", "cs": "Počet kusů"}
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

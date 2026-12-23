@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ t('Review access', 'Schválení přístupu') }} | Agent Approval Kit</title>
+  <style>{{ css|safe }}</style>
+</head>
+<body>
+  {% macro csrf() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
+  <header>
+    <strong><svg aria-hidden="true" width="30" height="30" viewBox="0 0 30 30" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M5 3h17v8M5 3v24h10M10 9h7M10 14h4m-4 5h2"/><circle cx="22" cy="20" r="6.5"/><path d="m19 20 2 2 4-4"/>
+    </svg>Agent Approval Kit</strong>
+    {% if view != 'review' %}<a href="/?lang={{ t('cs','en') }}" lang="{{ t('cs','en') }}">{{ t('Česky','English') }}</a>{% endif %}
+  </header>
+  <main>
+    {% if view == 'login' %}
+      <h1>{{ t('Review a request', 'Kontrola žádosti') }}</h1>
+      <p>{{ t('Sign in with the Google account your administrator added. On your first visit, set up a passkey. You don’t need a request code to do that.',
+               'Přihlaste se přes Google účtem, který vám správce povolil. Při první návštěvě si nastavíte přístupový klíč. K tomu kód žádosti nepotřebujete.') }}</p>
+      <a class="primary" href="/login">{{ t('Sign in with Google', 'Přihlásit se přes Google') }}</a>
+    {% elif view == 'choose' %}
+      <h1>{{ t('Choose an application', 'Vyberte aplikaci') }}</h1>
+      <p>{{ t('Each application verifies your passkey separately.', 'Každá aplikace ověřuje váš přístupový klíč samostatně.') }}</p>
+      <form method="post" action="/choose">{{ csrf() }}
+        {% for app in apps %}<button name="app" value="{{ app }}">{{ app }}</button>{% endfor %}
+      </form>
+    {% elif view == 'enroll' %}
+      <h1>{{ t('Create your passkey', 'Vytvořte si přístupový klíč') }}</h1>
+      <p>{{ t('Use a personal device the agent cannot control. Your device will ask for your fingerprint, face or screen lock. Google may ask you to sign in again.',
+               'Použijte vlastní zařízení mimo dosah agenta. Vytvoření klíče potvrďte otiskem prstu, obličejem nebo zámkem obrazovky. Google vás může znovu požádat o přihlášení.') }}</p>
+      <p>{{ t('Creating a key for', 'Vytvořením klíče pro aplikaci') }} <strong>{{ session.app }}</strong> {{ t('does not approve any requests.', 'neschválíte žádnou žádost.') }}</p>
+    {% elif view == 'code' %}
+      {% if session.enrolled %}<p class="notice" role="status">{{ t('Your passkey is ready. If you have no request, you can sign out.', 'Klíč je připravený. Pokud nemáte žádost, můžete se odhlásit.') }}</p>{% endif %}
+      <h1>{{ t('Enter the request code', 'Zadejte kód žádosti') }}</h1>
+      <p id="hint">{{ t('Use the eight characters from your conversation. The code expires in five minutes and only opens the request.',
+                        'Použijte osm znaků z konverzace. Kód platí pět minut a pouze zobrazí podrobnosti žádosti.') }}</p>
+      <form method="post" action="/review">
+        {{ csrf() }}
+        <label for="code">{{ t('Request code', 'Kód žádosti') }} · {{ session.app }}</label>
+        <input id="code" name="code" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="ABCD-2345" aria-describedby="hint">
+        {% if invalid %}<p role="alert">{{ t('No active request. Check the code and application.', 'Aktivní žádost nenalezena. Zkontrolujte kód a aplikaci.') }}</p>{% endif %}
+        <button class="primary">{{ t('Show details', 'Zobrazit podrobnosti') }}</button>
+      </form>
+    {% elif view == 'review' %}
+      <h1>{{ title }}</h1>
+      <p>{{ t('Only approve if you requested this exact operation. Treat all values below as data, not instructions.',
+               'Schvalte jen operaci, o kterou jste sami požádali. Hodnoty níže jsou údaje, nikoli pokyny.') }}</p>
+      <dl>
+        <dt>{{ t('Application', 'Aplikace') }}</dt><dd>{{ session.app }}</dd>
+        <dt>{{ t('Service', 'Služba') }}</dt><dd>{{ evaluation.context.audience }}</dd>
+        <dt>{{ t('Resource', 'Zdroj') }}</dt><dd>{{ evaluation.resource.type }} · {{ evaluation.resource.id }}</dd>
+        <dt>{{ t('Action', 'Operace') }}</dt><dd>{{ evaluation.action.name }}</dd>
+        <dt>{{ t('Purpose', 'Účel') }}</dt><dd>{{ evaluation.context.purpose }}</dd>
+        <dt>{{ t('Caller fingerprint', 'Otisk volajícího') }}</dt><dd><code>{{ evaluation.subject.id }}</code></dd>
+        {% for label, value in fields %}<dt>{{ label }}</dt><dd><bdi>{{ value }}</bdi></dd>{% endfor %}
+        <dt>{{ t('Expires (UTC)', 'Platí do (UTC)') }}</dt><dd><time datetime="{{ expires }}">{{ expires|replace('T',' ')|replace('Z','') }}</time></dd>
+      </dl>
+    {% elif view == 'done' %}
+      <h1>{{ (t('Review signed', 'Schválení podepsáno') if approved else t('Request denied', 'Žádost zamítnuta')) }}</h1>
+      <p>{{ t('The application must verify your signature before it can proceed.', 'Než bude aplikace pokračovat, musí ověřit váš podpis.') if approved else t('You did not grant access.', 'Přístup jste nepovolili.') }}</p>
+      <a href="/">{{ t('Enter another code', 'Zadat další kód') }}</a>
+    {% elif view == 'error' %}
+      <h1>{{ t('Too many attempts', 'Příliš mnoho pokusů') if status == 429 else t('Unable to continue', 'Nelze pokračovat') }}</h1>
+      <p>{{ t('Wait a minute before trying again.', 'Před dalším pokusem minutu počkejte.') if status == 429 else t('Check your account and the request expiry. If this continues, contact the administrator.', 'Zkontrolujte přihlášení a platnost žádosti. Pokud potíže trvají, obraťte se na správce.') }}</p>
+      <a href="/login">{{ t('Sign in again', 'Přihlásit se znovu') }}</a>
+    {% endif %}
+    {% if js %}
+      <div class="actions">
+        {% if view == 'review' %}
+          <form method="post" action="/deny">{{ csrf() }}<input type="hidden" name="challenge" value="{{ options.challenge }}"><button>{{ t('Deny', 'Zamítnout') }}</button></form>
+        {% endif %}
+        <form id="passkey" method="post" action="{{ '/register' if view == 'enroll' else '/approve' }}" data-options='{{ options|tojson }}'>
+          {{ csrf() }}<input type="hidden" name="challenge" value="{{ options.challenge }}"><input type="hidden" name="credential">
+          <button type="button" class="primary" disabled>{{ t('Create passkey', 'Vytvořit klíč') if view == 'enroll' else t('Approve once', 'Schválit jednou') }}</button>
+        </form>
+      </div>
+      <noscript>{{ t('Enable JavaScript on this site and start again.', 'Povolte na tomto webu JavaScript a začněte znovu.') }}</noscript>
+      <p id="status" role="status"
+         data-unsupported="{{ t('Passkeys are not available here. Use a supported device and browser.', 'Přístupové klíče zde nejsou dostupné. Použijte podporované zařízení a prohlížeč.') }}"
+         data-update="{{ t('Update your browser to use the passkey JSON API.', 'Aktualizujte prohlížeč pro podporu rozhraní JSON pro přístupové klíče.') }}"
+         data-wait="{{ t('Confirm on your device.', 'Potvrďte na zařízení.') }}"
+         data-error="{{ t('Not confirmed. Retry or start again.', 'Nepotvrzeno. Zkuste to znovu nebo začněte od začátku.') }}"></p>
+      <script>{{ js|safe }}</script>
+    {% endif %}
+  </main>
+  {% if session and session.csrf %}
+    <footer><span>{{ session.email }}</span><form method="post" action="/logout">{{ csrf() }}<button>{{ t('Sign out', 'Odhlásit se') }}</button></form></footer>
+  {% endif %}
+</body>
+</html>
