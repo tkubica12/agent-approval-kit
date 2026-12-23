@@ -1,0 +1,191 @@
+import copy
+import json
+import secrets
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from flask import Flask
+
+from approval_kit import Busy, Client, SlowDown, Trust, Unavailable
+from approval_kit.proof import (
+    challenge_for, encode, enrollment_nonce, login_nonce, registered, verify_proof,
+)
+from kit.api import decide, review, routes
+from kit.policy import Policy
+from kit.store import SQLiteStore, State
+from tests.fixtures import CLIENT, EMAIL, ORIGIN, Authenticator, Identity, registry
+
+OPTIONS = dict(operation="reserve", purpose="stock")
+SCOPE = dict(sku="BOX-42", count=3)
+
+
+class Standalone(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.google = Identity()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.private = str(Path(temp.name, "consumer.db"))
+        self.shared = str(Path(temp.name, "kit.db"))
+        self.token, self.config = registry()
+        self.auth = Authenticator()
+        self.restart()
+        self.enterContext(patch("approval_kit.proof.fetch", return_value=self.google.keys))
+        self.enterContext(patch("approval_kit.client.fetch", side_effect=self.call))
+        self.session = {"app": "warehouse", "owner": "owner"}
+
+    def restart(self):
+        self.policy = Policy(ORIGIN, self.config, azure=False)
+        self.state = State(SQLiteStore(self.shared))
+        self.trust = Trust(SQLiteStore(self.private), origin=ORIGIN, audience="inventory", app_id="warehouse",
+                           owner="owner", client_id=CLIENT, email=EMAIL)
+        self.client = Client(self.trust, token=self.token, resource_type="warehouse", resource_id="east")
+        self.app = Flask(__name__)
+        self.app.register_blueprint(routes(self.policy, self.state))
+        self.app.register_error_handler(Unavailable, lambda error: ({"error": "invalid"}, 403))
+
+    def call(self, url, *, data, headers, status):
+        response = self.app.test_client().open(url, method="GET" if data is None else "POST", data=data, headers=headers)
+        self.assertEqual(response.status_code, status)
+        return response.json
+
+    def begin(self):
+        challenge = secrets.token_urlsafe(32)
+        return self.trust.sync(challenge, self.google.token(login_nonce(ORIGIN, challenge)))
+
+    def enroll(self):
+        pending = self.begin()
+        challenge = pending["challenge"]
+        registration = self.auth.credential(challenge, register=True)
+        credential = registered(registration, challenge, ORIGIN)
+        nonce = enrollment_nonce(self.trust.binding, pending["issuer"], credential, challenge)
+        response = self.trust.sync(challenge, self.google.token(nonce), registration)
+        self.assertEqual(response["credential_id"], credential["credential_id"])
+        self.state.run(lambda data, now: data["pins"].update({
+            self.policy.pin_key("warehouse", "owner"): {"email": EMAIL, "credential": credential}}))
+
+    def prepare(self):
+        return self.client.prepare("worker", SCOPE, **OPTIONS)
+
+    def approve(self, request):
+        _, _, challenge = self.state.run(lambda data, now: review(
+            self.policy, data, now, self.session, "sid", request["user_code"]))
+        assertion = self.auth.credential(challenge)
+        self.state.run(lambda data, now: decide(self.policy, data, now, self.session, "sid", challenge, assertion, True))
+
+    def claim(self, request):
+        return self.client.claim("worker", request["request_id"], **OPTIONS)
+
+    def test_restart_idempotence_and_racing_consumers(self):
+        self.enroll()
+        with ThreadPoolExecutor(4) as pool:
+            requests = list(pool.map(lambda _: self.prepare(), range(4)))
+        self.assertEqual(len({r["request_id"] for r in requests}), 1)
+        self.assertEqual(len({r["user_code"] for r in requests}), 1)
+        request = requests[0]
+        with self.assertRaises(Busy):
+            self.client.prepare("worker", dict(SCOPE, count=5), **OPTIONS)
+        self.restart()
+        self.approve(request)
+        self.restart()
+
+        def claim(_):
+            try:
+                return self.claim(request)[0]
+            except (SlowDown, Unavailable):
+                return None
+
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(list(pool.map(claim, range(8))).count(SCOPE), 1)
+        self.restart()
+        self.assertEqual(self.claim(request), ("consumed", None))
+        self.assertNotIn("BOX-42", json.dumps(self.state.store.read("installation")))
+        self.assertNotIn("BOX-42", json.dumps(self.trust.store.read(self.client.key)))
+
+    def test_enrollment_rejects_substitution_and_identity_changes(self):
+        pending = self.begin()
+        challenge = pending["challenge"]
+        registration = self.auth.credential(challenge, register=True)
+        credential = registered(registration, challenge, ORIGIN)
+        nonce = enrollment_nonce(self.trust.binding, pending["issuer"], credential, challenge)
+        for override in ({"sub": "wrong"}, {"aud": "wrong"}, {"email_verified": False}, {"email": "other@example.org"},
+                         {"iss": "https://other.example.org"}, {"iat": int(time.time()) - 400}):
+            with self.assertRaises(Unavailable):
+                self.trust.sync(challenge, self.google.token(nonce, **override), registration)
+        with self.assertRaises(Unavailable):
+            self.trust.sync(challenge, self.google.token(nonce), Authenticator().credential(challenge, register=True))
+        self.assertIsNone(self.trust.anchor())
+        self.trust.sync(challenge, self.google.token(nonce), registration)
+        self.assertEqual(self.begin()["credential_id"], credential["credential_id"])
+        other = Authenticator().credential(challenge, register=True)
+        other_nonce = enrollment_nonce(self.trust.binding, pending["issuer"], registered(other, challenge, ORIGIN), challenge)
+        with self.assertRaises(Unavailable):
+            self.trust.sync(challenge, self.google.token(other_nonce), other)
+
+    def test_forged_kit_and_scope_changes_do_not_grant(self):
+        self.enroll()
+        request = self.prepare()
+        key = request["request_id"]
+        evaluation = self.trust.store.read(self.client.key)["evaluation"]
+        nonce = secrets.token_urlsafe(32)
+        challenge = encode(challenge_for(ORIGIN, evaluation, nonce))
+        proof = dict(nonce=nonce, assertion=self.auth.credential(challenge))
+        anchor = self.trust.anchor()
+        for field in ("owner", "purpose", "request_id", "app_id", "audience", "expires"):
+            altered = copy.deepcopy(evaluation)
+            altered["context"][field] = "other"
+            with self.assertRaises(Unavailable):
+                verify_proof(ORIGIN, altered, proof, anchor)
+        for param in ({"uv": False}, {"origin": "https://other.example.org"}, {"rp": "example.org"}):
+            with self.assertRaises(Unavailable):
+                verify_proof(ORIGIN, evaluation, dict(proof, assertion=self.auth.credential(challenge, **param)), anchor)
+        with self.assertRaises(Unavailable):
+            self.client.claim("other", key, **OPTIONS)
+        self.approve(request)
+        fake = Authenticator()
+        forged = fake.credential(challenge)
+        with patch.object(self.client, "_call", side_effect=[
+            self._call_task(key), {"decision": True, "context": {"proof": dict(nonce=nonce, assertion=forged),
+                                                                 "credential": fake.credential(challenge, register=True)}}
+        ]), self.assertRaises(Unavailable):
+            self.claim(request)
+
+    def _call_task(self, key):
+        return self.client._call("/access/v1/requests/" + key)
+
+    def test_unrequestable_and_expired(self):
+        with self.assertRaises(Unavailable):
+            self.client.prepare("worker", dict(SCOPE, count=True), **OPTIONS)
+        with patch("time.time", return_value=time.time() + 301):
+            request = self.prepare()
+        with patch("time.time", return_value=time.time() + 602):
+            self.assertEqual(self.claim(request), ("expired", None))
+            self.state.cleanup()
+            self.assertFalse(self.state.store.read("installation")["requests"])
+
+    def test_binding_and_cross_application(self):
+        request = self.prepare()
+        key = request["request_id"]
+        evaluation = self.trust.store.read(self.client.key)["evaluation"]
+        hint = self.client._call("/access/v1/evaluation", evaluation)["context"]
+        evaluation["denial"] = dict(evaluation_id=hint["evaluation_id"], reason=hint["reason"],
+                                     expires_at=hint["access_request"]["expires_at"])
+        evaluation["context"]["authorization_details"][0]["parameters"]["count"] = 4
+        headers = {"Authorization": "Bearer " + self.token, "Idempotency-Key": key}
+        http = self.app.test_client()
+        self.assertEqual(http.post("/access/v1/requests", json=evaluation, headers=headers).status_code, 403)
+        other, config = registry()
+        self.config["apps"]["other"] = config["apps"]["warehouse"]
+        self.restart()
+        headers["Authorization"] = "Bearer " + other
+        self.assertEqual(self.app.test_client().get("/access/v1/requests/" + key, headers=headers).status_code, 403)
+        self.config["apps"]["warehouse"]["resources"][0]["operations"].clear()
+        self.restart()
+        with self.assertRaises(Unavailable):
+            self.approve(request)
