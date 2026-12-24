@@ -48,6 +48,11 @@ button + button { margin-top: .7rem; }
 footer { border-top: 1px solid var(--rule); padding-top: .5rem; }
 footer button { border: none; background: none; padding-inline: 0; text-decoration: underline; }
 #installation { margin-top: 2rem; color: var(--ink); }
+.device { margin-top: 2rem; padding-top: .3rem; border-top: 1px solid var(--rule); font-size: .94rem; }
+.device p:empty { margin: 0; }
+.comparison { display: block; color: var(--ink); font: 700 1.8rem/1.4 ui-monospace, monospace; letter-spacing: .08em; }
+.match { display: flex; align-items: center; gap: .8rem; padding: .5rem 0 1rem; cursor: pointer; }
+.match input { margin: 0; width: 1.4rem; height: 1.4rem; flex: none; accent-color: var(--ink); }
 details { font-size: .92rem; }
 summary { padding: .7rem 0; cursor: pointer; }
 details p { color: #435d63; margin: .3rem 0; }

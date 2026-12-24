@@ -7,7 +7,9 @@ service verifies that signature itself and consumes its own saved request once.
 
 One installation serves one trusted group, with explicit applications, resources
 and owners. Use separate deployments and separate storage for separate groups.
-This is not a shared SaaS tenant boundary, a notification service or an OAuth server.
+This is not a shared SaaS tenant boundary or an OAuth server.
+
+[How it works: architecture, standards and both flows](docs/architecture.md)
 
 ## Deploy
 
@@ -24,6 +26,18 @@ Create a passkey and complete the second Google confirmation. No pending
 request, setup script or manual key transfer is needed. The site supports
 English and Czech; it requires an up-to-date browser with WebAuthn JSON support.
 Entering a code only opens a review. Deny unexpected requests.
+
+On Android, open the site in Chrome and choose **Add to Home screen → Install**
+from the menu when offered. The in-page install button appears only when
+the browser provides an installation prompt. Installation works independently
+of notifications and does not add offline access.
+
+With [optional Web Push](deploy/README.md#optional-web-push), select **Set up
+notifications** on the code page, allow notifications and confirm with your
+existing passkey. Tap a generic alert, sign in if needed and **compare** the
+displayed code with the code in your conversation. Check the operation as well,
+then confirm the match and sign with your passkey. No typing is needed. If an
+alert is missing or stale, use the original manual code on the bookmarked site.
 
 ## Consumer SDK
 
@@ -136,6 +150,9 @@ For one standalone HTTP example, run
 It starts two temporary loopback WSGI servers, completes first registration
 and a signed inventory reservation, checks replay rejection and shuts down.
 No test authentication mode exists in the deployed application.
+`python -m unittest -v tests.test_push` tests the notification path with a
+synthetic receiver, local decryption and a mocked transport. It does not
+contact a push provider.
 
 MIT licensed. Portions of the approval, enrollment and browser implementation
 are adapted from [Agent Mail Guard](https://github.com/tkubica12/agent-mail-guard).

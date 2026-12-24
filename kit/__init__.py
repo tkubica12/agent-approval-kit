@@ -10,6 +10,7 @@ from approval_kit.proof import Busy, SlowDown, Unavailable, loads
 from .api import routes
 from .oidc import Google
 from .policy import Policy
+from .push import configured
 from .store import BlobStore, SQLiteStore, State
 from .web import website
 
@@ -24,8 +25,9 @@ def create_app():
     app = Flask(__name__, static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=32768, MAX_FORM_MEMORY_SIZE=32768)
     app.extensions["approval_state"] = state
-    app.register_blueprint(routes(policy, state))
-    app.register_blueprint(website(policy, state, google))
+    push = configured()
+    app.register_blueprint(routes(policy, state, push))
+    app.register_blueprint(website(policy, state, google, push))
 
     @app.after_request
     def protect(response):

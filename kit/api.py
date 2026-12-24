@@ -9,6 +9,7 @@ from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import (
     SlowDown, Unavailable, challenge_for, digest, encode, loads, require, timestamp, verify_proof,
 )
+from .push import device_for
 from .store import charge
 
 
@@ -28,7 +29,7 @@ def task(origin, item):
     return result
 
 
-def routes(policy, state):
+def routes(policy, state, push=None):
     api = Blueprint("api", __name__)
 
     @api.before_request
@@ -95,13 +96,19 @@ def routes(policy, state):
                     and item["rule"] == digest(rule))
             require(denial == {"evaluation_id": item["evaluation_id"], "expires_at": timestamp(item["expires"]),
                                "reason": "approval_required"})
+            delivery = None
             if item["status"] == "evaluated":
                 code = "".join(secrets.choice("23456789ABCDEFGHJKLMNPQRSTUVWXYZ") for _ in range(8))
                 require(all(other.get("code") != code for other in data["requests"].values()))
                 item.update(status="pending", code=code, evaluation=evaluation, attempts=0)
-            return task(policy.origin, item)
+                if push:
+                    delivery = push.reserve(policy, data, now, item)
+            return task(policy.origin, item), delivery
 
-        return state.run(create), 202
+        reply, delivery = state.run(create)
+        if delivery:
+            push.deliver(state, delivery)
+        return reply, 202
 
     @api.get(REQUESTS + "/<key>")
     def poll(key):
@@ -117,27 +124,38 @@ def routes(policy, state):
     return api
 
 
-def review(policy, data, now, session, sid, code):
+def notified_item(policy, data, target):
+    item = next((item for item in data["requests"].values() if item.get("notification") == target), None)
+    require(item and item["status"] == "pending" and item["app"] in policy.apps and item["owner"] in policy.users)
+    device = device_for(policy, data, item["app"], item["owner"])
+    require(device and item["device"] == device["id"])
+    return item
+
+
+def review(policy, data, now, session, sid, code, *, target=None):
     name, owner = session["app"], session["owner"]
     charge(data, "code:" + owner, now, 5)
     code = code.strip().upper().replace("-", "").encode()
-    for item in data["requests"].values():
+    candidates = [notified_item(policy, data, target)] if target else data["requests"].values()
+    for item in candidates:
         if (item["app"], item["owner"], item["status"]) != (name, owner, "pending"):
             continue
-        if not hmac.compare_digest(code, item["code"].encode()):
+        if not target and not hmac.compare_digest(code, item["code"].encode()):
             continue
         rule = policy.match(name, item["evaluation"], now)
         require(item["rule"] == digest(rule) and item["fingerprint"] == digest(item["evaluation"]))
         if item["attempts"] >= 5:
             raise SlowDown()
         nonce = secrets.token_urlsafe(32)
-        item.update(nonce=nonce, session=digest(sid), attempts=item["attempts"] + 1)
+        item.update(nonce=nonce, session=digest(sid), attempts=item["attempts"] + 1, compare=bool(target))
+        if target:
+            del item["notification"]
         session["review"] = item["id"]
         return item["evaluation"], rule, encode(challenge_for(policy.origin, item["evaluation"], nonce))
     return None  # Commit even a failed lookup against the owner's attempt limit.
 
 
-def decide(policy, data, now, session, sid, challenge, assertion, approved):
+def decide(policy, data, now, session, sid, challenge, assertion, approved, *, matched=False):
     item = data["requests"].get(session.get("review"))
     require(item and item["status"] == "pending" and item.get("session") == digest(sid)
             and item["app"] == session["app"] and item["owner"] == session["owner"])
@@ -146,6 +164,9 @@ def decide(policy, data, now, session, sid, challenge, assertion, approved):
     require(item["rule"] == digest(rule) and digest(evaluation) == item["fingerprint"])
     require(encode(challenge_for(policy.origin, evaluation, item["nonce"])) == challenge)
     if approved:
+        if item.get("compare"):
+            device = device_for(policy, data, item["app"], item["owner"])
+            require(matched and device and device["id"] == item["device"])
         proof = dict(nonce=item["nonce"], assertion=assertion)
         pin = data["pins"][policy.pin_key(item["app"], item["owner"])]
         verify_proof(policy.origin, evaluation, proof, pin["credential"])
@@ -155,4 +176,6 @@ def decide(policy, data, now, session, sid, challenge, assertion, approved):
         del item["code"]
     for key in ("nonce", "session", "evaluation"):
         del item[key]
+    for key in ("notification", "device", "compare"):
+        item.pop(key, None)
     del session["review"]

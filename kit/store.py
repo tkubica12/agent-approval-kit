@@ -83,8 +83,12 @@ class State:
         def change(data):
             nonlocal result
             now = int(time.time())
-            for bucket in ("sessions", "flows", "requests"):
+            data.setdefault("devices", {})
+            for bucket in ("sessions", "flows", "requests", "devices"):
                 data[bucket] = {k: v for k, v in data[bucket].items() if v["expires"] > now}
+            for session in data["sessions"].values():
+                if "pair" in session and session["pair"]["expires"] <= now:
+                    del session["pair"]
             data["rates"] = {k: v for k, v in data["rates"].items() if v[-1] > now - 900}
             result = operation(data, now)
             return data

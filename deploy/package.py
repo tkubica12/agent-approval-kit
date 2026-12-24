@@ -23,6 +23,7 @@ def package():
         with ZipFile(output, "w", ZIP_DEFLATED) as archive:
             for pattern in ("function_app.py", "host.json", "LICENSE", "approval_kit/*.py", "kit/*.py",
                             "kit/owner.css", "kit/passkey.js", "kit/install.js", "kit/templates/page.html",
+                            "kit/subscribe.js", "kit/sw.js", "kit/open.js",
                             "kit/manifest.webmanifest", "kit/icon-192.png", "kit/icon-512.png"):
                 for path in ROOT.glob(pattern):
                     archive.write(path, path.relative_to(ROOT))

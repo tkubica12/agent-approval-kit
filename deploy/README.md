@@ -104,6 +104,77 @@ into the image. For a native single-host run, install `requirements-local.txt`,
 set the same environment plus an absolute `KIT_DB` path and run `python -m kit`
 on an isolated host. Waitress listens on port 8080 on all interfaces.
 
+## Optional Web Push
+
+The HTTPS site is installable independently of push. Serve `/`, `/manifest.webmanifest`,
+`/icon-192.png`, `/icon-512.png`, `/open` and `/sw.js` on the same public
+origin. Keep all HTML, session and approval responses uncached. The service
+worker handles only push and notification clicks. It does not intercept
+fetches, cache responses or store sign-in state. [Chrome decides](https://web.dev/articles/install-criteria)
+when to offer an installation prompt based on HTTPS, the manifest, prior
+installation and user engagement. The browser menu may also offer a shortcut.
+
+Omit all three settings for manual codes only. To enable pairing:
+
+| App setting | Value |
+| --- | --- |
+| `KIT_VAPID_PRIVATE_KEY` | A dedicated, stable P-256 private scalar, 32 raw bytes encoded as 43 unpadded base64url characters. Generate it offline with a trusted key tool. Use a managed identity Key Vault reference on Azure. Never place it in source, deployment outputs, logs or the image. |
+| `KIT_VAPID_SUBJECT` | An operator contact such as `mailto:security@example.org` or an HTTPS origin without a path. This is shared with the push provider. |
+| `KIT_PUSH_ORIGINS` | For Android Chrome: `https://fcm.googleapis.com`. A comma-separated subset of this origin, `https://updates.push.services.mozilla.com` and `https://web.push.apple.com` is supported. No ports, redirects, custom hosts or wildcard domains. |
+
+The template accepts `vapidKeyReference` (an App Service Key Vault reference,
+**not the key**), `vapidSubject` and `pushOrigins`. Grant the app identity read
+access to that dedicated secret only. Validate delivery separately; browser
+and provider support varies. Invalid settings disable notifications, never
+the manual review requirement.
+
+One browser per owner and application can be paired for up to 90 days. Pairing
+requires a signed-in owner, browser permission and a fresh assertion from the
+existing passkey. The Kit stores the sensitive subscription in private state.
+Revoke it from the code page, even on a different device. Sign-out alone does
+not revoke it. Disable the browser permission separately if needed. Revoke
+before changing the VAPID key or moving to another browser; remove the old
+browser subscription through site settings before pairing with the new key.
+
+The provider sees routing and timing metadata. The lock screen can reveal that
+a review exists. Only a generic message is shown. The encrypted locator expires
+with the task; already dispatched alerts cannot be recalled. The Kit attempts
+delivery at most once per new task and at most five times per app and owner in
+five minutes. An interrupted send, throttling or provider outage may lose an
+alert. HTTP 404/410 retires the subscription. Never retry an operation just to
+get a notification. Use the same code manually.
+
+## Diagnosing sign-in
+
+The Kit writes one-line JSON events at WARNING. Route `FunctionAppLogs` to
+a protected Log Analytics workspace, or capture the WSGI process logs. The
+template does not provision a monitoring service. Do not enable unrestricted
+request logging or collect callback URLs. Restrict readers and retention.
+
+Use the **diagnostic ID** shown on a failure, never the callback URL. The
+random ID connects both Google round trips, app calls, the local commit and
+the response page. It travels to the authenticated enrollment endpoint in
+`X-Approval-Diagnostic-Id` only. It is separate from authentication state and
+must never authorize a request. A lost cookie can break correlation.
+
+```kusto
+FunctionAppLogs
+| where TimeGenerated > ago(1h) and Message contains "approval.enrollment"
+| extend e = parse_json(Message)
+| where e.diagnostic_id == "<diagnostic ID>"
+| project TimeGenerated, e.component, e.stage, e.outcome, e.http_status, e.duration_ms
+| order by TimeGenerated asc
+```
+
+`login_sync` and `register_sync` describe the remote response, not a grant.
+`http_status` is zero when no remote response exists or the step is internal.
+`timeout`, `transport` and `http_error` distinguish transport failures from
+HTTP responses. `identity` includes ID token and signing-key verification.
+`save` means the Kit committed its session. `register_callback` reports the
+redirect and `page` the server response, not delivery to a device. If a
+confirmation is uncertain, start a fresh sign-in. Never replay a callback,
+reset a pin automatically or rely on logs as evidence of approval.
+
 ## Operations
 
 Verify a fresh sign-in and registration, denial, one-time approval and replay

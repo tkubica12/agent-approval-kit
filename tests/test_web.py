@@ -62,7 +62,7 @@ class Web(unittest.TestCase):
         self.enterContext(patch("approval_kit.proof.fetch", return_value=self.google.keys))
         self.enterContext(patch("kit.oidc.fetch", side_effect=self.exchange))
 
-    def configure(self):
+    def configure(self, **settings):
         for name, app in self.config["apps"].items():
             for resource in app["resources"]:
                 owner = resource["owner"]
@@ -85,7 +85,7 @@ class Web(unittest.TestCase):
         for name, app in self.config["apps"].items():
             app["enrollment_url"] = endpoint + "/enroll/" + name
         env = dict(KIT_ORIGIN=ORIGIN, KIT_DB=str(self.directory / "kit.db"), KIT_GOOGLE_CLIENT_ID=CLIENT,
-                   KIT_GOOGLE_CLIENT_SECRET=secrets.token_urlsafe(32), KIT_CONFIG=json.dumps(self.config))
+                   KIT_GOOGLE_CLIENT_SECRET=secrets.token_urlsafe(32), KIT_CONFIG=json.dumps(self.config), **settings)
         with patch.dict(os.environ, env, clear=True):
             self.app = create_app()
         self.http = self.app.test_client()

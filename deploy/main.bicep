@@ -10,6 +10,10 @@ param googleClientId string
 param googleClientSecret string
 @secure()
 param registry object
+@description('Optional Key Vault reference for the VAPID secret, never a raw private key.')
+param vapidKeyReference string = ''
+param vapidSubject string = ''
+param pushOrigins string = ''
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: 'ak${uniqueString(resourceGroup().id, name)}'
@@ -74,6 +78,9 @@ resource site 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'KIT_GOOGLE_CLIENT_SECRET', value: googleClientSecret }
         { name: 'KIT_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}${containers[1].name}' }
         { name: 'KIT_CONFIG', value: string(registry) }
+        { name: 'KIT_VAPID_PRIVATE_KEY', value: vapidKeyReference }
+        { name: 'KIT_VAPID_SUBJECT', value: vapidSubject }
+        { name: 'KIT_PUSH_ORIGINS', value: pushOrigins }
       ]
     }
   }

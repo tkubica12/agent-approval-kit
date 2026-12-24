@@ -1,0 +1,116 @@
+# How Agent Approval Kit works
+
+An inventory agent asks to reserve three boxes. The inventory service knows
+which warehouse, caller and products are allowed. The Kit knows which person
+can review that action. Neither a chat response nor a notification is proof
+of consent. The inventory service must verify a signature over **this one
+reservation** before it acts.
+
+## Who holds what
+
+| Component | Responsibility and private state |
+| --- | --- |
+| Agent | Requests a permitted workflow and shows the short code. It has no Kit service credential, enrollment channel or passkey. |
+| Protected service | Authenticates the caller, validates business rules, freezes the operation and owns its credential pin and one-use ledger. |
+| Kit | Authenticates applications, applies its registry, renders exact fields, verifies the owner and coordinates short-lived tasks. Its database is separate from the service. |
+| Owner's device | Creates and uses the passkey. The browser can opt in to an encrypted notification, independently of installation. |
+
+One installation is a trusted group, not a multi-tenant isolation boundary.
+The Kit must serve honest review pages. WebAuthn verifies the origin, challenge
+and user verification, not what the screen actually showed.
+
+## 1. Enroll without a live request
+
+```mermaid
+sequenceDiagram
+    actor Owner
+    participant Kit
+    participant Google
+    participant Service
+    Owner->>Kit: Open the bookmarked site
+    Kit->>Google: Sign in with state, nonce and PKCE
+    Google-->>Kit: Authorization code
+    Kit->>Service: Verified ID token and login challenge
+    Service-->>Kit: Registration challenge or existing pin
+    opt No existing passkey
+        Kit->>Owner: Create a passkey with user verification
+        Owner-->>Kit: WebAuthn registration
+        Kit->>Google: Confirm identity with a key-bound nonce
+        Google-->>Kit: Second authorization code
+        Kit->>Service: ID token, challenge and registration
+        Service-->>Kit: Independently verified public credential
+    end
+    Kit-->>Owner: Enter a code or pair notifications
+```
+
+For each authorization code the Kit exchanges the code server-side. Both
+systems check Google's signature, issuer, audience, verified email, subject,
+time and nonce. The second nonce binds the key to a service-generated
+challenge, the installation, origin, application, service and owner. The
+service verifies WebAuthn itself, pins only the first credential and never
+takes a replacement key from a task. The Kit checks the returned public
+credential against its own result.
+
+The service may have saved a key even if the reply or the Kit's final write
+failed. A **new sign-in**, not a reload of the callback, synchronizes that
+existing pin. If there is no pin, the site offers registration again and
+waits for a user action. Signing in never authorizes a business operation.
+
+## 2. Review one operation
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant Service
+    participant Kit
+    actor Owner
+    Agent->>Service: Explicitly prepare a reservation
+    Service->>Kit: Evaluate the frozen operation
+    Kit-->>Service: Deny with a requestable hint
+    Service->>Kit: Submit the bound access request
+    Kit-->>Service: Task and code
+    Service-->>Agent: Show code and expiry
+    alt Paired browser
+        Kit-->>Owner: Generic Web Push alert
+        Owner->>Kit: Open one request and compare the code
+    else Manual
+        Owner->>Kit: Enter the code at the trusted origin
+    end
+    Kit-->>Owner: Exact fields, service, caller and expiry
+    Owner->>Kit: Deny or sign one approval
+    Service->>Kit: Poll, then re-evaluate if approved
+    Kit-->>Service: Current decision and assertion if allowed
+    Service->>Service: Verify, consume once and recheck policy
+    Service-->>Agent: Result within the approved scope
+```
+
+A plain denial creates no task. Submission must echo the denied evaluation.
+Only the first committed submission can trigger a delivery attempt. The
+notification carries no code, owner, application, parameters or authority.
+Its random locator travels in the encrypted payload, then in a same-origin
+fragment removed before the browser posts it. It is not a login credential.
+The server checks the currently paired device record, owner, application,
+policy and pending task again, including after a sign-in redirect. An opened
+locator cannot select a second request. The manual route remains available.
+
+Every review creates a fresh challenge over the immutable operation and
+request identity. A newer review invalidates an older challenge. The comparison
+checkbox is an explicit acknowledgement, not cryptographic proof that a human
+read the code. Both paths require a fresh user-verified assertion for approval.
+The service uses its own stored key and snapshot. It consumes its record
+atomically **before** the side effect and fails closed on ambiguity.
+
+## Standards and boundaries
+
+| Standard | Use here |
+| --- | --- |
+| [OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0-final.html) | Single evaluation subset: subject, resource, action, context and decision. |
+| [Access Request and Approval Profile](https://openid.github.io/authzen/authzen-access-request-approval-profile-1_0.html) | Experimental draft flow: requestable denial, separate submission, task, re-evaluation. Approval is not a permit. |
+| [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396) | RAR-style `authorization_details` with one typed operation. No OAuth authorization grant is issued by the Kit. |
+| [OpenID Connect](https://openid.net/specs/openid-connect-core-1_0.html) and [PKCE](https://www.rfc-editor.org/rfc/rfc7636) | Google authenticates the owner. The Kit is a relying party, not an identity provider. |
+| [WebAuthn](https://www.w3.org/TR/webauthn-3/) | Registration, optional pairing and per-request user verification. |
+| [Web Push](https://www.rfc-editor.org/rfc/rfc8030), [message encryption](https://www.rfc-editor.org/rfc/rfc8291) and [VAPID](https://www.rfc-editor.org/rfc/rfc8292) | Optional notification transport only. No push-based approval or CIBA flow. |
+
+These are implementation boundaries, not a certification claim. See the
+[deployment guide](../deploy/README.md) for privacy limits, diagnostics and
+recovery.
