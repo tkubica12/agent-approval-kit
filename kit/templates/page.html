@@ -3,6 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#005c52">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <title>{{ t('Review access', 'Schválení přístupu') }} | Agent Approval Kit</title>
   <style>{{ css|safe }}</style>
 </head>
@@ -95,6 +98,17 @@
          data-wait="{{ t('Confirm on your device.', 'Potvrďte na zařízení.') }}"
          data-error="{{ t('Not confirmed. Retry or start again.', 'Nepotvrzeno. Zkuste to znovu nebo začněte od začátku.') }}"></p>
       <script>{{ js|safe }}</script>
+    {% endif %}
+    {% if install %}
+      <section id="installation">
+        <button type="button" hidden>{{ t('Install app', 'Nainstalovat aplikaci') }}</button>
+        <details>
+          <summary>{{ t('Add to your home screen', 'Přidat na plochu') }}</summary>
+          <p>{{ t('In Chrome on Android, open the ⋮ menu, choose Add to Home screen, then Install if offered. If you only see Create shortcut, you can use that instead. You’ll need an internet connection.',
+                   'V Chromu na Androidu otevřete nabídku ⋮, vyberte Přidat na plochu a pak Nainstalovat, pokud je tato možnost dostupná. Pokud vidíte jen Vytvořit zástupce, můžete použít i ten. Aplikace vyžaduje připojení k internetu.') }}</p>
+        </details>
+      </section>
+      <script>{{ install|safe }}</script>
     {% endif %}
   </main>
   {% if session and session.csrf %}

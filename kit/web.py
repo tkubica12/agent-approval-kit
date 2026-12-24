@@ -26,6 +26,7 @@ def asset(name):
 
 CSS, STYLE_HASH = asset("owner.css")
 JS, SCRIPT_HASH = asset("passkey.js")
+INSTALL, INSTALL_HASH = asset("install.js")
 
 STAGES = {
     "register": ("Checking the new passkey", "Kontrola nového přístupového klíče"),
@@ -62,12 +63,15 @@ def website(policy, state, google):
     def page(view, **values):
         language = lang()
         script = view in ("review", "enroll")
+        install = view in ("login", "code")
+        hashes = [SCRIPT_HASH] if script else [INSTALL_HASH] if install else []
         html = render_template("page.html", view=view, lang=language, t=lambda en, cs: cs if language == "cs" else en,
-                               css=CSS, js=JS if script else "", **values)
+                               css=CSS, js=JS if script else "", install=INSTALL if install else "", **values)
         response = make_response(html)
         response.headers["Content-Security-Policy"] = (
             "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://accounts.google.com; "
-            f"style-src {STYLE_HASH}; script-src " + (SCRIPT_HASH if script else "'none'")
+            "img-src 'self'; manifest-src 'self'; "
+            f"style-src {STYLE_HASH}; script-src " + (" ".join(hashes) or "'none'")
         )
         if "lang" in request.args:
             response.set_cookie("language", language, secure=secure, httponly=True, samesite="Lax")
@@ -91,6 +95,16 @@ def website(policy, state, google):
 
     def apps_for(owner):
         return sorted({key[0] for key, resource in policy.rules.items() if resource["owner"] == owner})
+
+    @web.get("/manifest.webmanifest")
+    def manifest():
+        return Path(__file__).with_name("manifest.webmanifest").read_bytes(), {"Content-Type": "application/manifest+json"}
+
+    @web.get("/icon-192.png")
+    @web.get("/icon-512.png")
+    def icon():
+        filename = "icon-192.png" if request.path == "/icon-192.png" else "icon-512.png"
+        return Path(__file__).with_name(filename).read_bytes(), {"Content-Type": "image/png"}
 
     def session_for(data, *, post=False, ready=False):
         session = data["sessions"].get(digest(sid()))

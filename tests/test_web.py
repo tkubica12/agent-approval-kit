@@ -5,6 +5,7 @@ import json
 import os
 import re
 import secrets
+import struct
 import tempfile
 import threading
 import time
@@ -122,7 +123,7 @@ class Web(unittest.TestCase):
         registration = self.auth.credential(options(page)["challenge"], register=True)
         code = self.callback(self.post("/register", page, credential=json.dumps(registration)))
         self.assertIn("Enter the request code", code.text)
-        self.assertNotIn("<script>", code.text)
+        self.assertNotIn("parseCreationOptionsFromJSON", code.text)
         return code
 
     def check_csp(self, page):
@@ -208,6 +209,30 @@ class Web(unittest.TestCase):
         self.login()
         with self.assertRaises(Unavailable):
             self.client.prepare("worker", SCOPE, **OPTIONS)
+
+    def test_installation_assets_are_public_and_origin_relative(self):
+        self.configure()
+        login = self.http.get("/")
+        self.assertIn('rel="manifest" href="/manifest.webmanifest"', login.text)
+        self.assertIn("manifest-src 'self'", login.headers["Content-Security-Policy"])
+        self.assertIn("img-src 'self'", login.headers["Content-Security-Policy"])
+        self.assertIn('<button type="button" hidden>Install app', login.text)
+        self.assertIn("Přidat na plochu", self.http.get("/?lang=cs").text)
+        manifest = self.http.get("/manifest.webmanifest")
+        self.assertEqual(manifest.mimetype, "application/manifest+json")
+        self.assertFalse(manifest.headers.get("Set-Cookie"))
+        self.assertEqual([manifest.json[k] for k in ("id", "scope", "start_url", "display")], ["/", "/", "/", "standalone"])
+        sizes = set()
+        for icon in manifest.json["icons"]:
+            self.assertTrue(icon["src"].startswith("/icon-"))
+            response = self.http.get(icon["src"])
+            self.assertEqual(response.mimetype, "image/png")
+            self.assertEqual(response.data[:8], b"\x89PNG\r\n\x1a\n")
+            width, height = struct.unpack(">II", response.data[16:24])
+            self.assertEqual(icon["sizes"], f"{width}x{height}")
+            sizes.add((width, height))
+        self.assertEqual(sizes, {(192, 192), (512, 512)})
+        self.assertEqual(self.http.get("/icon-256.png").status_code, 404)
 
     def registration(self, **extra):
         page = self.callback(self.http.get("/login"))

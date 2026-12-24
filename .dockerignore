@@ -7,6 +7,9 @@
 !kit/*.py
 !kit/*.css
 !kit/*.js
+!kit/manifest.webmanifest
+!kit/icon-192.png
+!kit/icon-512.png
 !kit/templates/
 !kit/templates/*.html
 !LICENSE

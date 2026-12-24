@@ -6,6 +6,7 @@
   --rule: #bbcdd0;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: auto; width: min(38rem, 100%); padding: 0 clamp(1rem, 5vw, 2rem) 2rem; }
 header, header strong, .actions, footer { display: flex; align-items: center; gap: .6rem; }
 header, footer { justify-content: space-between; }
@@ -46,6 +47,11 @@ button + button { margin-top: .7rem; }
 [role="alert"], noscript { color: #923820; }
 footer { border-top: 1px solid var(--rule); padding-top: .5rem; }
 footer button { border: none; background: none; padding-inline: 0; text-decoration: underline; }
+#installation { margin-top: 2rem; color: var(--ink); }
+details { font-size: .92rem; }
+summary { padding: .7rem 0; cursor: pointer; }
+details p { color: #435d63; margin: .3rem 0; }
+@media (display-mode: standalone) { #installation { display: none; } }
 @media (max-width: 32rem) {
   dl { display: block; }
   dt { border: 0; padding-bottom: .15rem; }

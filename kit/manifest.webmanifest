@@ -1,0 +1,15 @@
+{
+  "id": "/",
+  "name": "Agent Approval Kit",
+  "short_name": "Approvals",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#005c52",
+  "background_color": "#f6f9f9",
+  "icons": [
+    {"src": "/icon-192.png", "type": "image/png", "sizes": "192x192"},
+    {"src": "/icon-512.png", "type": "image/png", "sizes": "512x512"},
+    {"src": "/icon-512.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable"}
+  ]
+}
