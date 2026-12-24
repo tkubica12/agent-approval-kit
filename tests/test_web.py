@@ -7,7 +7,9 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 import unittest
+from urllib.error import HTTPError, URLError
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +21,7 @@ from waitress import create_server
 from approval_kit import Client, Trust, Unavailable
 from approval_kit.proof import fetch
 from kit import create_app
+from kit.oidc import fetch as remote_fetch
 from kit.store import SQLiteStore
 from tests.fixtures import CLIENT, EMAIL, Authenticator, Identity, registry
 from tests.test_sdk import OPTIONS, SCOPE
@@ -205,6 +208,147 @@ class Web(unittest.TestCase):
         self.login()
         with self.assertRaises(Unavailable):
             self.client.prepare("worker", SCOPE, **OPTIONS)
+
+    def registration(self, **extra):
+        page = self.callback(self.http.get("/login"))
+        registration = self.auth.credential(options(page)["challenge"], register=True)
+        return self.post("/register", page, credential=json.dumps(dict(registration, **extra)))
+
+    def test_registration_forwards_only_verified_fields(self):
+        self.configure()
+        start = self.registration(clientExtensionResults={"unused": "x" * 15100})
+        self.assertEqual(start.status_code, 303)
+        flow = next(iter(self.app.extensions["approval_state"].store.read("installation")["flows"].values()))
+        self.assertNotIn("clientExtensionResults", flow["registration"])
+        self.identity.update(iss="accounts.google.com", email=EMAIL.upper(), azp=CLIENT)
+        with patch("kit.oidc.fetch", side_effect=self.exchange) as exchange:
+            page = self.callback(start)
+        self.assertIn("Enter the request code", page.text)
+        self.assertLess(len(exchange.call_args.kwargs["data"]), 16384)
+
+    def test_one_diagnostic_id_across_both_sign_ins_only(self):
+        self.configure()
+        with self.assertLogs("approval", "WARNING") as events, patch("kit.oidc.fetch", side_effect=self.exchange) as calls:
+            self.http.get("/", headers={"X-Approval-Diagnostic-Id": "a" * 32})
+            self.login()
+        records = [json.loads(r.getMessage()) for r in events.records]
+        ids = {r["diagnostic_id"] for r in records}
+        self.assertEqual(len(ids), 1)
+        diagnostic_id = ids.pop()
+        self.assertRegex(diagnostic_id, r"^[a-f0-9]{32}$")
+        self.assertNotEqual(diagnostic_id, "a" * 32)
+        self.assertTrue({"register", "register_callback", "login_callback", "login_sync", "register_sync",
+                         "save", "page"}.issubset({r["stage"] for r in records}))
+        for record in records:
+            self.assertEqual(record.keys(), {"event", "component", "diagnostic_id", "stage", "outcome",
+                                             "duration_ms", "http_status"})
+            self.assertEqual(record["outcome"], "ok")
+        for call in calls.call_args_list:
+            if call.args[0].startswith("https://oauth2"):
+                self.assertNotIn(diagnostic_id, str(call))
+            else:
+                self.assertEqual(call.kwargs["headers"]["X-Approval-Diagnostic-Id"], diagnostic_id)
+        for marker in (EMAIL, "synthetic", "http:", "https:", self.query["nonce"][0], self.query["state"][0],
+                       self.http.get_cookie("approval").value, self.trusts["warehouse", "owner"].anchor()["public_key"]):
+            self.assertNotIn(marker, str(events.output))
+
+    def test_remote_failures_do_not_expose_provider_data(self):
+        self.configure()
+        for error, category, status in (
+            (URLError(TimeoutError("private-timeout")), "timeout", 0),
+            (URLError("private-network"), "transport", 0),
+            (HTTPError("private-url", 403, "private-error", {}, None), "http_error", 403),
+            (HTTPError("private-url", 503, "private-error", {}, None), "http_error", 503),
+        ):
+            start = self.registration()
+
+            def fail_sync(url, **kwargs):
+                if url.startswith("https://oauth2"):
+                    return self.exchange(url, **kwargs)
+                return remote_fetch(url, **kwargs)
+
+            with self.assertLogs("approval", "WARNING") as events, patch("kit.oidc.fetch", side_effect=fail_sync), \
+                    patch("kit.oidc.build_opener") as opener:
+                opener.return_value.open.side_effect = error
+                page = self.callback(start, 403)
+            records = [json.loads(r.getMessage()) for r in events.records]
+            sync = next(r for r in records if r["stage"] == "register_sync")
+            self.assertEqual((sync["outcome"], sync["http_status"]), (category, status))
+            self.assertIn(sync["diagnostic_id"], page.text)
+            self.assertEqual("may already be saved" in page.text, status != 403)
+            self.assertNotIn("private-", page.text + str(events.output))
+            self.assertEqual(opener.return_value.open.call_count, 1)
+
+    def test_lost_confirmation_recovers_same_pin_on_login(self):
+        self.configure()
+        start = self.registration()
+
+        def lost_reply(url, **kwargs):
+            result = self.exchange(url, **kwargs)
+            if "credential_id" in result:
+                raise Unavailable("private response")
+            return result
+
+        with patch("kit.oidc.fetch", side_effect=lost_reply):
+            error = self.callback(start, 403)
+        self.assertIn("Confirming the passkey with the application", error.text)
+        self.assertNotIn("private response", error.text)
+        self.assertNotIn(EMAIL, error.text)
+        anchor = self.trusts["warehouse", "owner"].anchor()
+        self.assertTrue(anchor)
+        self.assertEqual(self.http.get(self.callback_path).status_code, 403)
+        self.assertIn("Enter the request code", self.callback(self.http.get("/login")).text)
+        self.assertEqual(self.trusts["warehouse", "owner"].anchor(), anchor)
+
+    def test_storage_failure_after_pin_does_not_require_a_new_key(self):
+        self.configure()
+        start = self.registration()
+        store = self.app.extensions["approval_state"].store
+        update = store.update
+
+        def fail_final_write(key, change, initial):
+            def before_commit(data):
+                updated = change(data)
+                if any("credential" in pin for pin in updated["pins"].values()):
+                    raise RuntimeError("private storage detail")
+                return updated
+
+            return update(key, before_commit, initial)
+
+        with patch.object(store, "update", side_effect=fail_final_write), self.assertLogs(level="ERROR") as logs:
+            error = self.callback(start, 503)
+        self.assertIn("Saving the sign-in session", error.text)
+        self.assertNotIn("private storage detail", error.text + str(logs.output))
+        self.assertFalse(store.read("installation")["sessions"])
+        self.assertTrue(self.trusts["warehouse", "owner"].anchor())
+        self.assertIn("Enter the request code", self.callback(self.http.get("/login")).text)
+
+    def test_pending_enrollment_expires_before_second_sign_in(self):
+        self.configure()
+        now = int(time.time())
+        with patch("time.time", return_value=now):
+            page = self.callback(self.http.get("/login"))
+        with patch("time.time", return_value=now + 250):
+            registration = self.auth.credential(options(page)["challenge"], register=True)
+            start = self.post("/register", page, credential=json.dumps(registration))
+        self.http.get("/?lang=cs")
+        with patch("time.time", return_value=now + 301), patch("kit.oidc.fetch") as exchange:
+            error = self.callback(start, 403)
+            exchange.assert_not_called()
+        self.assertIn("Platnost registrace klíče vypršela", error.text)
+        self.assertIsNone(self.trusts["warehouse", "owner"].anchor())
+        self.http.get("/?lang=en")
+        self.assertIn("Create your passkey", self.callback(self.http.get("/login")).text)
+
+    def test_account_switch_and_invalid_callback_are_distinct(self):
+        self.configure()
+        start = self.registration()
+        self.identity["sub"] = "another-subject"
+        error = self.callback(start, 403)
+        self.assertIn("Checking the selected account", error.text)
+        self.assertNotIn("another-subject", error.text)
+        self.assertIn("Checking the return from Google", self.http.get(self.callback_path).text)
+        self.assertIsNone(self.trusts["warehouse", "owner"].anchor())
 
     def test_concurrent_final_decisions(self):
         self.configure()

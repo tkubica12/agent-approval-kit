@@ -63,7 +63,19 @@
       <a href="/">{{ t('Enter another code', 'Zadat další kód') }}</a>
     {% elif view == 'error' %}
       <h1>{{ t('Too many attempts', 'Příliš mnoho pokusů') if status == 429 else t('Unable to continue', 'Nelze pokračovat') }}</h1>
-      <p>{{ t('Wait a minute before trying again.', 'Před dalším pokusem minutu počkejte.') if status == 429 else t('Check your account and the request expiry. If this continues, contact the administrator.', 'Zkontrolujte přihlášení a platnost žádosti. Pokud potíže trvají, obraťte se na správce.') }}</p>
+      {% if message %}<p>{{ t(*message) }} <code>({{ stage }})</code></p>{% endif %}
+      {% if status == 429 %}
+        <p>{{ t('Wait a minute before trying again.', 'Před dalším pokusem minutu počkejte.') }}</p>
+      {% elif uncertain %}
+        <p>{{ t('Your passkey may already be saved. Sign in again with the same Google account to check. Do not refresh this page.',
+                 'Klíč už může být uložený. Stav ověříte novým přihlášením stejným účtem Google. Tuto stránku neobnovujte.') }}</p>
+      {% elif message %}
+        <p>{{ t('Sign in again with the same Google account. If the application already saved your passkey, you won’t need to create another one.',
+                 'Přihlaste se znovu stejným účtem Google. Pokud už aplikace váš klíč uložila, nebudete muset vytvářet další.') }}</p>
+      {% else %}
+        <p>{{ t('Check your account and the request expiry. If this continues, contact the administrator.', 'Zkontrolujte přihlášení a platnost žádosti. Pokud potíže trvají, obraťte se na správce.') }}</p>
+      {% endif %}
+      {% if diagnostic_id %}<p>{{ t('Diagnostic ID', 'Diagnostické ID') }}: <code>{{ diagnostic_id }}</code></p>{% endif %}
       <a href="/login">{{ t('Sign in again', 'Přihlásit se znovu') }}</a>
     {% endif %}
     {% if js %}

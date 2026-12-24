@@ -9,12 +9,12 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from flask import Blueprint, make_response, redirect, render_template, request
+from flask import Blueprint, g, make_response, redirect, render_template, request
 
 from approval_kit.proof import (
-    NONCE, TTL, decode, digest, encode, enrollment_nonce, loads, registered, require, timestamp,
+    NONCE, TTL, Unavailable, decode, digest, encode, enrollment_nonce, google_claims, loads, registered, require, timestamp,
 )
-from . import api, oidc
+from . import api, diagnostics, oidc
 from .store import charge
 
 
@@ -26,6 +26,27 @@ def asset(name):
 
 CSS, STYLE_HASH = asset("owner.css")
 JS, SCRIPT_HASH = asset("passkey.js")
+
+STAGES = {
+    "register": ("Checking the new passkey", "Kontrola nového přístupového klíče"),
+    "session": ("Restoring the sign-in session", "Obnovení přihlašovací relace"),
+    "return": ("Checking the return from Google", "Kontrola návratu z Googlu"),
+    "expired": ("Passkey registration expired", "Platnost registrace klíče vypršela"),
+    "exchange": ("Completing Google sign-in", "Dokončení přihlášení přes Google"),
+    "identity": ("Verifying the Google identity", "Ověření identity Google"),
+    "account": ("Checking the selected account", "Kontrola zvoleného účtu"),
+    "connect": ("Connecting to the application", "Spojení s aplikací"),
+    "enroll": ("Confirming the passkey with the application", "Potvrzení klíče v aplikaci"),
+    "response": ("Checking the application’s response", "Kontrola odpovědi aplikace"),
+    "save": ("Saving the sign-in session", "Uložení přihlašovací relace"),
+    "login_start": ("Starting Google sign-in", "Zahájení přihlášení přes Google"),
+}
+
+
+def require_fresh(record):
+    if time.time() >= record.get("until", 0):
+        g.stage = "expired"
+        raise Unavailable()
 
 
 def website(policy, state, google):
@@ -54,7 +75,12 @@ def website(policy, state, google):
 
     @web.record_once
     def errors(setup):
-        setup.app.extensions["approval_error"] = lambda status: (page("error", status=status), status)
+        def error(status):
+            stage = getattr(g, "stage", None)
+            return page("error", status=status, stage=stage, message=STAGES.get(stage),
+                        diagnostic_id=getattr(g, "diagnostic_id", None), uncertain=getattr(g, "uncertain", False)), status
+
+        setup.app.extensions["approval_error"] = error
 
     def sid():
         return request.cookies.get(cookie, "")
@@ -69,6 +95,8 @@ def website(policy, state, google):
     def session_for(data, *, post=False, ready=False):
         session = data["sessions"].get(digest(sid()))
         require(session and session["owner"] in policy.users)
+        if "diagnostic_id" in g:
+            diagnostics.restore(session)
         require(policy.users[session["owner"]]["email"].lower() == session["email"])
         if post:
             require(request.form.get("csrf") == session["csrf"])
@@ -85,21 +113,45 @@ def website(policy, state, google):
 
     @web.before_request
     def check_origin():
+        stage = {"web.login": "login_start", "web.callback": "return", "web.register": "register",
+                 "web.choose": "login_start", "web.home": "page" if sid() else None}.get(request.endpoint)
+        if stage:
+            diagnostics.begin(stage)
+            g.stage = stage
         if request.method == "POST":
             require(request.headers.get("Origin") == policy.origin
                     and request.mimetype == "application/x-www-form-urlencoded")
+
+    @web.after_request
+    def completed(response):
+        if "event" in g:
+            status = response.status_code
+            outcome = "ok"
+            if status >= 400:
+                outcome = "uncertain" if getattr(g, "uncertain", False) else "error" if status >= 500 else "rejected"
+                if g.stage in ("connect", "enroll", "exchange") and not getattr(g, "remote_attempt", False):
+                    stage = {"connect": "login_sync", "enroll": "register_sync", "exchange": "exchange"}[g.stage]
+                    diagnostics.record(stage, outcome)
+                elif g.stage != g.event and g.stage not in ("connect", "enroll", "exchange"):
+                    diagnostics.record(g.stage, outcome, status)
+            diagnostics.record(g.event, outcome, status)
+        return response
 
     @web.get("/")
     def home():
         if not sid():
             return page("login")
+        g.stage = "session"
         session = state.run(lambda data, now: session_for(data) if digest(sid()) in data["sessions"] else None)
         if not session:
+            diagnostics.record("session", "rejected")
             return page("login")
+        diagnostics.record("session", "ok")
         if "app" not in session:
             return page("choose", session=session, apps=apps_for(session["owner"]))
         if "challenge" in session:
-            require(time.time() < session["until"])
+            require_fresh(session)
+            g.stage = "register"
             options = {
                 "challenge": session["challenge"], "rp": {"name": "Agent Approval Kit", "id": rp},
                 "user": {"id": encode(bytes.fromhex(policy.pin_key(session["app"], session["owner"]))),
@@ -119,7 +171,7 @@ def website(policy, state, google):
             charge(data, "login", now, 60)
             data["sessions"].pop(digest(sid()), None)
             data["flows"].pop(digest(sid()), None)
-            data["flows"][digest(flow_id)] = dict(flow, expires=now + TTL)
+            data["flows"][digest(flow_id)] = dict(flow, expires=now + TTL, diagnostic_id=g.diagnostic_id)
 
         state.run(save)
         return move(redirect(url, 303), flow_id)
@@ -137,13 +189,24 @@ def website(policy, state, google):
 
     @web.get("/callback")
     def callback():
+        g.stage = "return"
+
         def take(data, now):
             flow = data["flows"].pop(digest(sid()), None)
             require(flow and flow["state"] == request.args.get("state"))
             return flow
 
         flow = state.run(take)
-        token, claims = google.exchange(flow, request.args.get("code"))
+        diagnostics.restore(flow)
+        g.event = "register_callback" if "registration" in flow else "login_callback"
+        if "registration" in flow:
+            require_fresh(flow)
+        g.stage = "exchange"
+        require("error" not in request.args)
+        token = google.exchange(flow, request.args.get("code"))
+        g.stage = "identity"
+        claims = google_claims(token, google.client_id, flow["nonce"])
+        g.stage = "account"
         owner = policy.emails.get(claims["email"])
         identity = [claims["iss"], claims["sub"]]
         require(owner and flow.get("identity", identity) == identity and flow.get("owner", owner) == owner)
@@ -153,14 +216,19 @@ def website(policy, state, google):
         names = apps_for(owner)
         require(names)
         name = flow.get("app") or (names[0] if len(names) == 1 else None)
-        session = dict(owner=owner, identity=identity, email=claims["email"], csrf=secrets.token_urlsafe(32))
+        session = dict(owner=owner, identity=identity, email=claims["email"], csrf=secrets.token_urlsafe(32),
+                       diagnostic_id=g.diagnostic_id)
         session_id = secrets.token_urlsafe(32)
         if name:
             require(name in names)
             body = dict(challenge=flow["challenge"], id_token=token)
+            g.stage = "connect"
             if "registration" in flow:
+                require_fresh(flow)
+                g.stage = "enroll"
                 body["registration"] = flow["registration"]
             result = oidc.sync(policy.apps[name], owner, body)
+            g.stage = "response"
             require(isinstance(result.get("issuer"), str) and re.fullmatch(NONCE, result["issuer"]))
             session.update(app=name, issuer=result["issuer"])
             if "challenge" in result:
@@ -188,20 +256,28 @@ def website(policy, state, google):
                     require(pin.setdefault("credential", credential) == credential)
             data["sessions"][digest(session_id)] = dict(session, expires=now + 600)
 
+        g.stage = "save"
+        started = time.monotonic()
         state.run(save)
+        diagnostics.record("save", "ok", started=started)
         return move(redirect("/", 303), session_id)
 
     @web.post("/register")
     def register():
         session = state.run(lambda data, now: session_for(data, post=True))
-        require("challenge" in session and time.time() < session["until"])
+        require("challenge" in session)
+        require_fresh(session)
         registration = loads(request.form.get("credential", ""))
         credential = registered(registration, session["challenge"], policy.origin)
+        # Browser JSON can also carry redundant key material and extension results.
+        # Forward only the evidence independently verified by the consumer.
+        registration = dict(id=registration["id"], rawId=registration["rawId"], type=registration["type"],
+                            response={key: registration["response"][key] for key in ("attestationObject", "clientDataJSON")})
         binding = policy.binding(session["app"], session["owner"])
         nonce = enrollment_nonce(binding, session["issuer"], credential, session["challenge"])
         return start(dict(app=session["app"], identity=session["identity"], owner=session["owner"], nonce=nonce,
                           issuer=session["issuer"], registration=registration, credential=credential,
-                          challenge=session["challenge"]))
+                          challenge=session["challenge"], until=session["until"]))
 
     @web.post("/review")
     def review():

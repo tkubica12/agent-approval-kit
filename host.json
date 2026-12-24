@@ -8,6 +8,6 @@
     "version": "[4.*, 5.0.0)"
   },
   "logging": {
-    "logLevel": { "default": "Warning", "Host.Results": "Warning" }
+    "logLevel": { "default": "Warning", "Host.Results": "Warning", "Function.approval_http.User": "Warning" }
   }
 }

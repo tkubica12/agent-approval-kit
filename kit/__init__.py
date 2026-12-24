@@ -46,7 +46,7 @@ def create_app():
         elif isinstance(error, HTTPException):
             status = error.code
         else:
-            logging.error("Approval service failure: %s", type(error).__name__)
+            logging.error("Approval service failure")
             status = 503
         if request.blueprint == "web":
             return app.extensions["approval_error"](status)
