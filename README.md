@@ -93,7 +93,9 @@ search, OAuth grant or CIBA flow.
 2. `POST /access/v1/requests` echoes the evaluation plus the denial binding.
    `Idempotency-Key` must be the consumer's random 32-character request ID.
    The Kit returns a task and an eight-character code. Identical retries share it.
-3. `GET /access/v1/requests/{id}` returns task state. Even `approved` grants nothing.
+3. `GET /access/v1/requests/{id}` authenticates the application and reads one
+   committed snapshot. Polling never updates the Kit's record, extends the
+   deadline or sends another notification. Even `approved` grants nothing.
 4. A new evaluation carries `context.approval`. With a current allow decision,
    the consumer verifies the WebAuthn assertion against its own anchor and original
    snapshot, then conditionally spends that snapshot.
@@ -124,8 +126,9 @@ consumer does not trust display text, a supplied key or a bare approval flag.
   values; do not send secrets, files, large bodies or bearer tokens as parameters.
   Bind larger objects through a digest plus human-reviewable metadata and verify
   them again in the consumer. The caller fingerprint is a digest, not anonymization.
-* Requests and OIDC flows expire in five minutes, sessions in ten. The Kit removes
-  expired records on transactions and every two minutes while running. Successful
+* Requests and OIDC flows expire in five minutes, sessions in ten. The Kit rejects
+  expired handles on read and removes expired records on writes and every two
+  minutes while running. Successful
   review drops the displayed parameters immediately. Five code lookups per owner
   per minute, five successful opens per request, twenty evaluations creating new
   requests per application per five minutes and a five-second consumer poll

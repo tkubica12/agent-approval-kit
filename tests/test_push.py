@@ -1,6 +1,7 @@
 import copy
 import json
 import secrets
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from approval_kit import Client
 from approval_kit.proof import decode, encode
+from kit import api
 from kit.push import Push
 from tests import test_web
 from tests.fixtures import EMAIL, Identity
@@ -87,6 +89,46 @@ class PushFlow(unittest.TestCase):
         self.assertEqual(self.web.post("/approve", page, match="yes", **fields).status_code, 200)
         self.assertEqual(self.web.client.claim("worker", pending["request_id"], **OPTIONS)[0], SCOPE)
         self.assertEqual(self.web.client.claim("worker", pending["request_id"], **OPTIONS), ("consumed", None))
+
+    def test_repeated_pending_during_notification_review_then_one_claim(self):
+        self.configure()
+        self.pair()
+        request_id = self.prepare()["request_id"]
+        link = self.payload()["link"]
+        opened, release = threading.Event(), threading.Event()
+        review = api.review
+
+        def pause_before_commit(*args, **kwargs):
+            result = review(*args, **kwargs)
+            opened.set()
+            self.assertTrue(release.wait(10))
+            return result
+
+        with patch("approval_kit.client.time") as clock, ThreadPoolExecutor(1) as pool:
+            clock.time.return_value = int(time.time())
+
+            def claim():
+                clock.time.return_value += 6
+                return self.web.client.claim("worker", request_id, **OPTIONS)
+
+            self.assertEqual(claim(), ("pending", None))
+            with patch("kit.api.review", side_effect=pause_before_commit):
+                opening = pool.submit(self.open, link)
+                try:
+                    self.assertTrue(opened.wait(5))
+                    for _ in range(11):
+                        self.assertEqual(claim(), ("pending", None))
+                finally:
+                    release.set()
+                page = opening.result()
+            self.assertEqual(page.status_code, 200)
+            self.assertEqual(claim(), ("pending", None))
+            challenge = options(page)["challenge"]
+            assertion = json.dumps(self.web.auth.credential(challenge))
+            self.assertEqual(self.web.post("/approve", page, challenge=challenge, credential=assertion,
+                                           match="yes").status_code, 200)
+            self.assertEqual(claim()[0], SCOPE)
+            self.assertEqual(claim(), ("consumed", None))
 
     def test_signed_out_link_survives_oidc_but_not_an_account_switch(self):
         self.configure()

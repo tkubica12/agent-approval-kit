@@ -21,7 +21,7 @@ class SQLiteStore:
             db.execute("CREATE TABLE IF NOT EXISTS records (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 
     def read(self, key):
-        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+        with closing(sqlite3.connect(Path(self.path).as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
             row = db.execute("SELECT value FROM records WHERE key=?", (key,)).fetchone()
             return json.loads(row[0]) if row else None
 
@@ -42,6 +42,20 @@ class BlobStore:
         if not re.fullmatch(r"https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/[a-z0-9-]{3,63}", url):
             raise ValueError("Expected a private container URL")
         self.container = ContainerClient.from_container_url(url, credential=ManagedIdentityCredential())
+
+    def read(self, key):
+        from azure.core.exceptions import ResourceNotFoundError
+
+        blob = self.container.get_blob_client(key + ".json")
+        try:
+            # A normal SDK retry delay alone can exceed the caller's 10 s timeout.
+            # The caller already polls again; never fall back to a stale snapshot.
+            stream = blob.download_blob(retry_total=0, connection_timeout=2, read_timeout=3)
+            return loads(stream.readall())
+        except ResourceNotFoundError as exc:
+            if exc.error_code != "BlobNotFound":
+                raise
+            return None
 
     def update(self, key, change, initial):
         from azure.core import MatchConditions
@@ -76,6 +90,14 @@ def charge(state, key, now, limit, window=60):
 class State:
     def __init__(self, store):
         self.store = store
+
+    def request(self, key):
+        snapshot = self.store.read("installation")
+        item = snapshot["requests"].get(key) if snapshot is not None else None
+        # Check after I/O. Physical removal belongs to writers and the cleanup timer.
+        if item and item["expires"] > time.time():
+            return item
+        return None
 
     def run(self, operation):
         result = None

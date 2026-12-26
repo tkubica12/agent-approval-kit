@@ -1,4 +1,4 @@
-"""Fixed-schema enrollment events. No request, exception or identity fields."""
+"""Fixed-schema events. No request, exception or identity fields."""
 
 import json
 import logging
@@ -38,6 +38,20 @@ def record(stage, outcome, status=0, *, started=None):
     elapsed = time.monotonic() - (g.started if started is None else started)
     data = dict(event="approval.enrollment", component="kit", diagnostic_id=g.diagnostic_id,
                 stage=stage, outcome=outcome, http_status=status, duration_ms=max(0, int(elapsed * 1000)))
+    _emit(data)
+
+
+def poll(stage, outcome, started, status=0):
+    if (stage not in ("auth", "read", "total", "handler")
+            or outcome not in ("ok", "pending", "approved", "denied", "unavailable", "rejected",
+                               "keys_unavailable", "error")
+            or type(status) is not int or status not in (0, 200, 401, 403, 404, 429, 503)):
+        return
+    _emit(dict(event="approval.poll", component="kit", stage=stage, outcome=outcome, http_status=status,
+               duration_ms=max(0, int((time.monotonic() - started) * 1000))))
+
+
+def _emit(data):
     try:
         LOG.warning(json.dumps(data, separators=(",", ":")))
     except (OSError, RuntimeError):

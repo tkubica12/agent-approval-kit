@@ -1,10 +1,12 @@
 import copy
 import json
 import secrets
+import sqlite3
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -107,6 +109,30 @@ class Standalone(unittest.TestCase):
         self.assertEqual(self.claim(request), ("consumed", None))
         self.assertNotIn("BOX-42", json.dumps(self.state.store.read("installation")))
         self.assertNotIn("BOX-42", json.dumps(self.trust.store.read(self.client.key)))
+
+    def test_pending_snapshot_during_writer_then_approval_and_expiry(self):
+        self.enroll()
+        request = self.prepare()
+        key = request["request_id"]
+        store = self.state.store
+        with closing(sqlite3.connect(self.shared)) as writer, patch.object(store, "update", wraps=store.update) as writes:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE records SET value='{}' WHERE key='installation'")
+            for _ in range(12):
+                self.assertEqual(self._call_task(key)["task"]["status"], "pending")
+            writes.assert_not_called()
+            writer.rollback()
+        self.approve(request)
+        self.assertEqual(self._call_task(key)["task"]["status"], "approved")
+        self.assertEqual(self.claim(request)[0], SCOPE)
+        self.assertEqual(self.claim(request), ("consumed", None))
+        with patch("time.time", return_value=time.time() + 301):
+            response = self.app.test_client().get("/access/v1/requests/" + key,
+                                                  headers={"Authorization": "Bearer " + self.token})
+            self.assertEqual(response.status_code, 403)
+            self.assertIn(key, store.read("installation")["requests"])
+            self.state.cleanup()
+            self.assertNotIn(key, store.read("installation")["requests"])
 
     def test_enrollment_rejects_substitution_and_identity_changes(self):
         pending = self.begin()

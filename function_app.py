@@ -1,13 +1,15 @@
 """HTTP and cleanup triggers for Azure Functions Flex Consumption."""
 
 import logging
+import time
 from io import BytesIO, StringIO
 from urllib.parse import unquote_to_bytes, urlsplit
 
 import azure.functions as func
 
 from approval_kit import Unavailable
-from kit import create_app
+from approval_kit.client import REQUESTS
+from kit import create_app, diagnostics
 
 
 def bridge(site, req):
@@ -50,10 +52,21 @@ except (KeyError, TypeError, ValueError, AttributeError, Unavailable):
 
 @app.route(route="{*path}", methods=["GET", "POST"])
 def approval_http(req: func.HttpRequest) -> func.HttpResponse:
-    if site is None:
-        return func.HttpResponse("Service unavailable. / Služba není dostupná.", status_code=503,
-                                 headers={"Cache-Control": "no-store"}, mimetype="text/plain")
-    return bridge(site, req)
+    started = time.monotonic()
+    polling = req.method == "GET" and urlsplit(req.url).path.startswith(REQUESTS + "/")
+    status = 0
+    try:
+        if site is None:
+            status = 503
+            return func.HttpResponse("Service unavailable. / Služba není dostupná.", status_code=status,
+                                     headers={"Cache-Control": "no-store"}, mimetype="text/plain")
+        response = bridge(site, req)
+        status = response.status_code
+        return response
+    finally:
+        if polling:
+            outcome = "ok" if status == 200 else "rejected" if 400 <= status < 500 else "error"
+            diagnostics.poll("handler", outcome, started, status)
 
 
 @app.timer_trigger(schedule="0 */2 * * * *", arg_name="timer", use_monitor=False)

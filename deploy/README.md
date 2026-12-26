@@ -175,6 +175,45 @@ redirect and `page` the server response, not delivery to a device. If a
 confirmation is uncertain, start a fresh sign-in. Never replay a callback,
 reset a pin automatically or rely on logs as evidence of approval.
 
+## Diagnosing task polling
+
+Each authenticated status GET reads a fresh committed installation snapshot
+without a SQLite write transaction or Blob upload. A concurrent review may
+still be pending in that snapshot. Poll again at the advertised interval.
+Missing, expired and other applications' tasks return the same rejection;
+they never become an approval. The consumer's independent polling backoff,
+re-evaluation and one-use ledger still apply.
+
+Each process caches only the configured tenant's public signing key set for
+up to five minutes. It verifies the token and application ACL on every call.
+Unknown key IDs can trigger a refresh after a five-second cooldown. A failed
+refresh does not authorize a token using an expired key set. Key discovery
+uses a two-second socket timeout. Status downloads use a two-second connect
+and three-second read timeout with no storage pipeline retry backoff. These
+are per-operation limits, not an end-to-end deadline.
+
+With the same `FunctionAppLogs` destination, inspect aggregate WARNING events
+without collecting task IDs, codes, URLs, identities or payloads:
+
+```kusto
+FunctionAppLogs
+| where TimeGenerated > ago(1h) and Message contains "approval.poll"
+| extend e = parse_json(Message)
+| where e.event == "approval.poll" and e.component == "kit"
+| summarize calls=count(), p95_ms=percentile(tolong(e.duration_ms), 95),
+            max_ms=max(tolong(e.duration_ms))
+  by bin(TimeGenerated, 5m), stage=tostring(e.stage),
+     outcome=tostring(e.outcome), status=toint(e.http_status)
+```
+
+`auth` includes key discovery (`keys_unavailable` on connection failure);
+`read` includes storage authentication and snapshot decoding. Both use
+status zero for internal work. `total` measures the API route and `handler`
+the enclosing Functions invocation including the WSGI bridge. These timings
+overlap; do not add them. Neither measures cold start, queueing before Python
+or delivery back to the consumer. A consumer-side error alone cannot identify
+the failing phase or establish what HTTP status the Kit returned.
+
 ## Operations
 
 Verify a fresh sign-in and registration, denial, one-time approval and replay

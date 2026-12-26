@@ -8,12 +8,18 @@ from urllib.parse import urlsplit
 
 import jwt
 
-from approval_kit.proof import (
-    ID, TTL, Unavailable, digest, identifier, require, service_url, signed_claims, site_origin,
-)
+from approval_kit.proof import ID, TTL, Unavailable, digest, identifier, require, service_url, site_origin
 
 GUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 TYPES = {"str": str, "bool": bool, "int": int}
+
+
+class SigningKeysUnavailable(Unavailable):
+    """Entra signing keys could not be loaded. No stale keys or unsigned fallback."""
+
+
+def authority(tenant):
+    return "https://login.microsoftonline.com/" + tenant
 
 
 def valid(condition):
@@ -47,6 +53,7 @@ class Policy:
         valid(isinstance(self.apps, dict) and 0 < len(self.apps) <= 32)
         self.emails = {}
         self.rules = {}
+        self.signing_keys = {}
         identities = set()
         secrets = set()
         for owner, user in self.users.items():
@@ -69,6 +76,12 @@ class Policy:
                 valid(all(re.fullmatch(GUID, value) for value in pins.values()))
                 valid(re.fullmatch(r"(?:api://)?" + GUID, app["enrollment_resource"]))
                 identity = pins["tenant_id"], pins["object_id"]
+                tenant = pins["tenant_id"]
+                if tenant not in self.signing_keys:
+                    self.signing_keys[tenant] = jwt.PyJWKClient(
+                        authority(tenant) + "/discovery/v2.0/keys", timeout=2, lifespan=300,
+                        cache_keys=False, cooldown_duration=5,
+                    )
             else:
                 valid(app.keys() == {"audience", "token_sha256", "enrollment_url", "enrollment_token", "resources"})
                 identity = app["token_sha256"]
@@ -112,7 +125,9 @@ class Policy:
         else:
             require(0 < len(token) <= 16384)
             try:
-                hint = jwt.decode(token, options={"verify_signature": False})
+                decoded = jwt.decode_complete(token, options={"verify_signature": False})
+                hint, header = decoded["payload"], decoded["header"]
+                require(header.get("alg") == "RS256" and isinstance(header.get("kid"), str) and header["kid"])
             except (jwt.PyJWTError, ValueError, TypeError):
                 raise Unavailable() from None
             for name, app in self.apps.items():
@@ -120,8 +135,22 @@ class Policy:
                 tenant = pins["tenant_id"]
                 if hint.get("tid") != tenant or hint.get("oid") != pins["object_id"]:
                     continue
-                authority = "https://login.microsoftonline.com/" + tenant
-                claims = signed_claims(token, authority + "/discovery/v2.0/keys", authority + "/v2.0", pins["audience"])
+                # The unverified hint only selects a configured tenant. Cache public
+                # key sets, never tokens or authorization decisions.
+                try:
+                    key = self.signing_keys[tenant].get_signing_key(header["kid"])
+                    require(key.key_type == "RSA")
+                    claims = jwt.decode(
+                        token, key.key, algorithms=["RS256"], issuer=authority(tenant) + "/v2.0",
+                        audience=pins["audience"],
+                        options={"strict_aud": True, "require": ["iat", "exp", "iss", "aud", "sub"]},
+                    )
+                except jwt.PyJWKClientConnectionError:
+                    raise SigningKeysUnavailable() from None
+                except (jwt.PyJWTError, ValueError, TypeError, KeyError):
+                    raise Unavailable() from None
+                require(type(claims["iat"]) is int and type(claims["exp"]) is int)
+                require(isinstance(claims["sub"], str) and 0 < len(claims["sub"].strip()) <= 255)
                 require(claims.get("tid") == tenant and claims.get("oid") == pins["object_id"]
                         and claims.get("ver") == "2.0" and claims.get("azp") == pins["client_id"]
                         and "scp" not in claims and claims.get("idtyp", "app") == "app")

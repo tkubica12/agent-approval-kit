@@ -2,6 +2,7 @@
 
 import hmac
 import secrets
+import time
 
 from flask import Blueprint, g, request
 
@@ -9,6 +10,8 @@ from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import (
     SlowDown, Unavailable, challenge_for, digest, encode, loads, require, timestamp, verify_proof,
 )
+from . import diagnostics
+from .policy import SigningKeysUnavailable
 from .push import device_for
 from .store import charge
 
@@ -34,10 +37,27 @@ def routes(policy, state, push=None):
 
     @api.before_request
     def authenticate():
+        polling = request.endpoint == "api.poll"
+        if polling:
+            g.poll_started = time.monotonic()
+        outcome = "error"
         try:
             g.application = policy.authenticate(request.headers.get("Authorization"))
-        except Unavailable:
+            outcome = "ok"
+        except Unavailable as exc:
+            outcome = "keys_unavailable" if isinstance(exc, SigningKeysUnavailable) else "rejected"
             return {"error": "unauthorized"}, 401, {"WWW-Authenticate": "Bearer"}
+        finally:
+            if polling:
+                diagnostics.poll("auth", outcome, g.poll_started)
+
+    @api.after_request
+    def completed(response):
+        if "poll_started" in g:
+            status = response.status_code
+            outcome = {401: "rejected", 403: "unavailable"}.get(status, "error")
+            diagnostics.poll("total", getattr(g, "poll_status", outcome), g.poll_started, status)
+        return response
 
     def body():
         require(request.mimetype == "application/json")
@@ -112,14 +132,17 @@ def routes(policy, state, push=None):
 
     @api.get(REQUESTS + "/<key>")
     def poll(key):
-        name = g.application
-
-        def read(data, now):
-            item = data["requests"].get(key)
-            require(item and item["app"] == name)
-            return task(policy.origin, item)
-
-        return state.run(read)
+        started = time.monotonic()
+        outcome = "error"
+        try:
+            item = state.request(key)
+            outcome = "ok"
+        finally:
+            diagnostics.poll("read", outcome, started)
+        require(item and item["app"] == g.application and item["id"] == key)
+        reply = task(policy.origin, item)
+        g.poll_status = item["status"]
+        return reply
 
     return api
 
