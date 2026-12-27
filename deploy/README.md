@@ -1,5 +1,11 @@
 # Deployment
 
+For either deployment, register a Google web client. In production, allow only
+`https://<your-site>/callback`. Use a stable, lowercase HTTPS origin without
+a port, path or trailing slash. An origin change requires new WebAuthn
+enrollment. Use the same client ID in the [consumer](../README.md#consumer-sdk)
+but keep the client secret only in Kit settings.
+
 ## Azure Functions Flex Consumption
 
 Use a separate installation for each trust group. The template creates a
@@ -10,11 +16,7 @@ for Functions host storage. Do not reuse this account for consumer data.
 The endpoints use HTTPS and identity-based access, not a VNet private endpoint.
 For isolated networks add network integration and DNS before deployment.
 
-1. Register a Google web client. Allow only `https://<your-site>/callback`.
-   Use the same client ID in the consumer, but keep the client secret only
-   in Kit settings. Register a stable public origin, lowercase and without
-   a trailing slash. An origin change requires new WebAuthn enrollment.
-2. Create a dedicated single-tenant **Kit API** registration accepting v2
+1. Create a dedicated single-tenant **Kit API** registration accepting v2
    access tokens. Give the protected service a managed identity. Set
    `entra.tenant_id` to the tenant, `entra.audience` to the Kit API application
    ID, `entra.client_id` to the calling identity's client ID and `entra.object_id`
@@ -24,17 +26,17 @@ For isolated networks add network integration and DNS before deployment.
    managed identity per application. No Graph or management permissions are
    needed. The API checks signature, fixed tenant issuer, v2 audience, `azp`
    and `oid`; delegated tokens are not accepted.
-3. Configure the reverse channel independently. `enrollment_url` points only
+2. Configure the reverse channel independently. `enrollment_url` points only
    to the protected service's dedicated HTTPS enrollment endpoint.
    `enrollment_resource` is its application ID or `api://<application ID>`.
    Allowlist the **Kit** managed identity only for this endpoint. Verify its
    access token with the consumer's own tenant, audience and caller checks.
    Never allow this identity to execute business operations.
-4. Copy [the registry](registry.example.json) outside the checkout and replace
-   every sample identifier and email. Keep each `users` alias unique, assign
-   exactly one owner to each `(app, resource type, resource id)` and specify
-   only allowed operations. `audience` outside `entra` is the logical target
-   service ID, not an OAuth audience. Application, audience, owner, resource,
+3. Copy [the registry](registry.example.json) outside the checkout and replace
+   every sample identifier, email and endpoint. Use a unique email for each
+   `users` alias. Assign one owner to each `(app, resource type, resource id)`
+   and specify only allowed operations. `audience` outside `entra` is the
+   logical service ID, not an OAuth audience. Application, audience, owner, resource,
    operation, purpose and field IDs use `[A-Za-z0-9][A-Za-z0-9_.-]{0,79}`.
    A field is `str`, `bool` or `int`; append `?` to allow JSON null. No missing
    or extra keys are accepted. Strings are limited to 2,048 characters without
@@ -42,7 +44,7 @@ For isolated networks add network integration and DNS before deployment.
    and HTTP bodies to 32 KiB. Both title translations are required. Optional
    `labels` translate field names, never values. Keep the registry small enough
    for an app setting. Set `operations` to `{}` for enrollment only.
-5. Create a private ARM parameters file with `name`, `origin`, `googleClientId`,
+4. Create a private ARM parameters file with `name`, `origin`, `googleClientId`,
    `googleClientSecret` (prefer a Key Vault parameter reference) and `registry`
    (an object, not JSON text). Keep all values out of source, build logs and
    the ZIP. The template stores the Google secret as a protected app setting;
@@ -55,17 +57,23 @@ For isolated networks add network integration and DNS before deployment.
 az deployment group create --subscription $subscription --resource-group $group `
   --template-file deploy\main.bicep --parameters "@$privateParameters" `
   --query properties.outputs
+```
+
+Use the returned `enrollmentPrincipalId` to complete the consumer allowlist.
+Wait for the storage role to propagate before deploying the code. Set `$name`
+to the Function App name from the parameters file.
+
+```powershell
 python deploy\package.py
 az functionapp deployment source config-zip --subscription $subscription `
   --resource-group $group --name $name --src dist\approval-kit.zip --build-remote false
 ```
 
-Wait for role propagation before deploying code. Use the returned
-`enrollmentPrincipalId` to complete the consumer allowlist. The ZIP builder
-resolves binary wheels for CPython 3.12 Linux x86-64 and includes only runtime
-sources, dependencies and license. Use a Linux-compatible Python environment
-and archive the verified ZIP and its SHA-256 for exact redeployment. Direct
-dependencies are pinned; transitive resolution may change between builds.
+The ZIP builder resolves binary wheels for CPython 3.12 Linux x86-64 and
+includes only runtime sources, dependencies and license. Use a Linux-compatible
+Python environment and archive the verified ZIP and its SHA-256 for exact
+redeployment. Direct dependencies are pinned; transitive resolution may change
+between builds.
 See [Functions infrastructure guidance](https://learn.microsoft.com/azure/azure-functions/functions-infrastructure-as-code).
 
 For an existing Flex app set `KIT_ORIGIN`, `KIT_GOOGLE_CLIENT_ID`,
@@ -77,10 +85,13 @@ Authorization headers out of platform, proxy and application logs.
 
 ## Docker and SQLite
 
-Use the same registry with **two replacements per application**: replace
-`entra` with `token_sha256` (lowercase SHA-256 hex of the raw backend token),
-and replace `enrollment_resource` with `enrollment_token` (different raw
-secret). Generate independent values using `secrets.token_urlsafe(32)` in
+Copy the [example registry](registry.example.json) outside the checkout and
+set your identifiers, email and enrollment URL. Make **two replacements per
+application**: replace `entra` with `token_sha256` (lowercase SHA-256 hex of
+the raw backend token), and replace `enrollment_resource` with
+`enrollment_token` (a different raw secret).
+
+Generate independent values using `secrets.token_urlsafe(32)` in
 a trusted provisioning environment, never in an agent. The consumer sends
 the first token and verifies the second. Do not share credentials across
 applications. Only the Kit mounts its `/data` volume. Run one instance.
@@ -89,7 +100,7 @@ Keep an environment file outside the checkout with `KIT_ORIGIN`,
 `KIT_GOOGLE_CLIENT_ID`, `KIT_GOOGLE_CLIENT_SECRET` and compact single-line
 `KIT_CONFIG`. The image sets `KIT_DB=/data/approvals.db`. Use HTTPS at the
 proxy, preserve the request Origin and disable caching. For local development
-only, `http://localhost:8080` is supported with an exact Google callback.
+only, use `http://localhost:8080` with `http://localhost:8080/callback`.
 Server-to-server HTTP is only for loopback or isolated single-label container
 hosts with explicit ports. Do not expose that network to the agent.
 
@@ -130,7 +141,8 @@ access to that dedicated secret only. Validate delivery separately; browser
 and provider support varies. Invalid settings disable notifications, never
 the manual review requirement.
 
-One browser per owner and application can be paired for up to 90 days. Pairing
+One browser per owner and application can be paired for up to 90 days. A push
+subscription endpoint cannot be shared across owners or applications. Pairing
 requires a signed-in owner, browser permission and a fresh assertion from the
 existing passkey. The Kit stores the sensitive subscription in private state.
 Revoke it from the code page, even on a different device. Sign-out alone does
@@ -154,7 +166,7 @@ template does not provision a monitoring service. Do not enable unrestricted
 request logging or collect callback URLs. Restrict readers and retention.
 
 Use the **diagnostic ID** shown on a failure, never the callback URL. The
-random ID connects both Google round trips, app calls, the local commit and
+random ID connects the Google round trips, app calls, the local commit and
 the response page. It travels to the authenticated enrollment endpoint in
 `X-Approval-Diagnostic-Id` only. It is separate from authentication state and
 must never authorize a request. A lost cookie can break correlation.
@@ -190,8 +202,8 @@ Each process caches only the configured tenant's public signing key set for
 up to five minutes. It verifies the token and application ACL on every call.
 Unknown key IDs can trigger a refresh after a five-second cooldown. A failed
 refresh does not authorize a token using an expired key set. Key discovery
-uses a two-second socket timeout. Read-only snapshots use a two-second connect
-and three-second read timeout with no storage pipeline retry backoff. These
+uses a two-second socket timeout. Read-only Blob snapshots use a two-second
+connect and three-second read timeout with no storage pipeline retry backoff. These
 are per-operation limits, not an end-to-end deadline.
 
 With the same `FunctionAppLogs` destination, inspect aggregate WARNING events
@@ -276,5 +288,5 @@ consumer. To close the installation, disable the protected service's exception
 path first, then stop the Kit and revoke channel access. Do not treat a UI
 outage as revocation. Pin recovery is deliberately administrative: stop traffic,
 revoke access, wait for outstanding requests to expire, verify the owner out of
-band and reprovision a fresh trust binding in **both** systems. No self-service
-key replacement or migration endpoint exists.
+band and reprovision a fresh trust binding in **both** systems. Owners cannot
+replace a pinned key through the web interface.
