@@ -61,6 +61,7 @@ def approval_http(req: func.HttpRequest) -> func.HttpResponse:
         ("POST", EVALUATE): ("approval.evaluate", "handler"),
     }.get((req.method, path))
     if req.method == "GET" and path.startswith(REQUESTS + "/"):
+        diagnostics.timing("approval.poll", "entry", "ok", started)
         timing = "approval.poll", "handler"
     status = 0
     try:

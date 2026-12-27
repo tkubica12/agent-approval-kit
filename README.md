@@ -30,7 +30,9 @@ Entering a code only opens a review. Deny unexpected requests.
 On Android, open the site in Chrome and choose **Add to Home screen → Install**
 from the menu when offered. The in-page install button appears only when
 the browser provides an installation prompt. Installation works independently
-of notifications and does not add offline access.
+of notifications. After the service worker activates, a public starting
+screen shows connection progress even on a slow network. Sign-in and review
+always require a live connection.
 
 With [optional Web Push](deploy/README.md#optional-web-push), select **Set up
 notifications** on the code page, allow notifications and confirm with your

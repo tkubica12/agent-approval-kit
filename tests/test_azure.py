@@ -162,6 +162,7 @@ class Azure(unittest.TestCase):
                 self.assertEqual(get().status_code, 503)
         blob.upload_blob.assert_not_called()
         events = [json.loads(record.getMessage()) for record in logs.records]
+        self.assertEqual([event["stage"] for event in events[:4]], ["entry", "auth", "total", "handler"])
         for event in events:
             self.assertEqual(event.keys(), {"event", "component", "stage", "outcome", "http_status", "duration_ms"})
             self.assertEqual(event["event"], "approval.poll")

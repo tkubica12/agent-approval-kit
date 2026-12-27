@@ -12,7 +12,7 @@ from urllib.request import Request, build_opener
 from flask import g
 
 from approval_kit.proof import SlowDown, Unavailable, _NoRedirect, encode, loads, login_nonce, require
-from .diagnostics import record
+from .diagnostics import record, timing
 
 
 class RemoteFailure(Unavailable):
@@ -24,19 +24,29 @@ class RemoteFailure(Unavailable):
 def fetch(url, *, data, headers=None):
     # The SDK deliberately collapses transport errors. Here we need their category,
     # never the exception text, URL, response body or request headers.
+    measure = headers and "X-Approval-Diagnostic-Id" in headers
+    stage, started, outcome = "sync_headers", time.monotonic(), "error"
     try:
         with build_opener(_NoRedirect).open(Request(url, data, headers or {}), timeout=10) as response:
             if response.status != 200:
                 raise RemoteFailure("http_error", response.status)
+            if measure:
+                timing("approval.navigation", stage, "ok", started)
+                stage, started = "sync_body", time.monotonic()
             raw = response.read(65537)
             require(len(raw) <= 65536)
-            return loads(raw)
+            result = loads(raw)
+            outcome = "ok"
+            return result
     except HTTPError as error:
         error.close()
         raise RemoteFailure("http_error", error.code) from None
     except (OSError, HTTPException) as error:
         reason = error.reason if isinstance(error, URLError) else error
         raise RemoteFailure("timeout" if isinstance(reason, TimeoutError) else "transport") from None
+    finally:
+        if measure:
+            timing("approval.navigation", stage, outcome, started)
 
 
 def exchange_json(stage, url, **kwargs):
@@ -89,8 +99,13 @@ def sync(app, owner, body):
     if "enrollment_resource" in app:
         from azure.identity import ManagedIdentityCredential
 
-        with ManagedIdentityCredential() as identity:
-            token = identity.get_token(app["enrollment_resource"] + "/.default").token
+        started, outcome = time.monotonic(), "error"
+        try:
+            with ManagedIdentityCredential() as identity:
+                token = identity.get_token(app["enrollment_resource"] + "/.default").token
+            outcome = "ok"
+        finally:
+            timing("approval.navigation", "sync_identity", outcome, started)
     else:
         token = app["enrollment_token"]
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",

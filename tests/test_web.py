@@ -12,6 +12,7 @@ import time
 import unittest
 from urllib.error import HTTPError, URLError
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -233,6 +234,41 @@ class Web(unittest.TestCase):
             sizes.add((width, height))
         self.assertEqual(sizes, {(192, 192), (512, 512)})
         self.assertEqual(self.http.get("/icon-256.png").status_code, 404)
+
+    def test_launch_worker_is_public_even_with_a_signed_in_owner(self):
+        self.configure()
+        before = self.http.get("/sw.js")
+        code = self.login()
+        with patch.object(self.app.extensions["approval_state"].store, "read", side_effect=AssertionError):
+            after = self.http.get("/sw.js?lang=cs")
+            landing = self.http.get("/open")
+        self.assertEqual(before.data, after.data)
+        self.assertEqual(after.mimetype, "text/javascript")
+        self.assertNotIn("Set-Cookie", after.headers)
+        for response in (after, landing):
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            for marker in (EMAIL, hidden(code, "csrf"), self.http.get_cookie("approval").value):
+                self.assertNotIn(marker, response.text)
+
+    def test_sync_wait_is_separated_from_body_read_without_retries(self):
+        self.configure()
+        for fail_body in (False, True):
+            with patch("kit.oidc.build_opener") as opener, self.assertLogs("approval", "WARNING") as records:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.status = 200
+                if fail_body:
+                    response.read.side_effect = TimeoutError("private-error")
+                else:
+                    response.read.return_value = b'{"result":"private-result"}'
+                with self.assertRaises(Unavailable) if fail_body else nullcontext():
+                    remote_fetch("https://private.example.org/enroll", data=b"private-request",
+                                 headers={"X-Approval-Diagnostic-Id": "a" * 32, "Authorization": "Bearer private-token"})
+            opener.return_value.open.assert_called_once()
+            events = [json.loads(record.getMessage()) for record in records.records]
+            self.assertEqual([(e["stage"], e["outcome"]) for e in events],
+                             [("sync_headers", "ok"), ("sync_body", "error" if fail_body else "ok")])
+            self.assertNotIn("private", str(records.output))
+            self.assertNotIn("a" * 32, str(records.output))
 
     def registration(self, **extra):
         page = self.callback(self.http.get("/login"))

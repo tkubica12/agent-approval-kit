@@ -24,9 +24,14 @@
                'Přihlaste se přes Google účtem, který vám správce povolil. Při první návštěvě si nastavíte přístupový klíč. K tomu kód žádosti nepotřebujete.') }}</p>
       <a class="primary" href="/login">{{ t('Sign in with Google', 'Přihlásit se přes Google') }}</a>
     {% elif view == 'open' %}
-      <h1>{{ t('Open a notification', 'Otevření oznámení') }}</h1>
-      <p>{{ t('If the request doesn’t open, use the code from your conversation.', 'Pokud se žádost neotevře, použijte kód z konverzace.') }}</p>
-      <a href="/">{{ t('Enter a code', 'Zadat kód') }}</a>
+      <h1 id="launch-status" role="status" data-offline="{{ t('You’re offline', 'Jste offline') }}"
+          data-invalid="{{ t('This link is incomplete', 'Odkaz není úplný') }}">{{ t('Opening the request…', 'Otevírám žádost…') }}</h1>
+      <div id="launch-help" hidden>
+        <p>{{ t('Check your connection. If the request doesn’t open, use the code from your conversation.',
+                 'Zkontrolujte připojení. Pokud se žádost neotevře, použijte kód z konverzace.') }}</p>
+        <a href="/">{{ t('Enter a code', 'Zadat kód') }}</a>
+      </div>
+      <noscript><a href="/">{{ t('Enter a code', 'Zadat kód') }}</a></noscript>
       <form action="/open" id="open-request" method="post"><input type="hidden" name="link"></form>
       <script>{{ opener|safe }}</script>
     {% elif view == 'choose' %}
@@ -140,6 +145,8 @@
       <script>{{ js|safe }}</script>
     {% endif %}
     {% if install %}
+      <p id="worker-unavailable" role="status" hidden>{{ t('Quick launch is unavailable. You can still use the site online.',
+                                                            'Rychlé spuštění není dostupné. Web můžete dál používat online.') }}</p>
       <section id="installation">
         <button type="button" hidden>{{ t('Install app', 'Nainstalovat aplikaci') }}</button>
         <details>

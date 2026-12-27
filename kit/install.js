@@ -1,4 +1,9 @@
 (() => {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js", {scope: "/"}).catch(() => {
+      document.getElementById("worker-unavailable").hidden = false;
+    });
+  }
   const controls = document.getElementById("installation");
   const button = controls.querySelector("button");
   const standalone = window.matchMedia("(display-mode: standalone)");

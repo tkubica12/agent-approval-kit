@@ -108,9 +108,11 @@ on an isolated host. Waitress listens on port 8080 on all interfaces.
 
 The HTTPS site is installable independently of push. Serve `/`, `/manifest.webmanifest`,
 `/icon-192.png`, `/icon-512.png`, `/open` and `/sw.js` on the same public
-origin. Keep all HTML, session and approval responses uncached. The service
-worker handles only push and notification clicks. It does not intercept
-fetches, cache responses or store sign-in state. [Chrome decides](https://web.dev/articles/install-criteria)
+origin. Keep all HTML, session and approval responses uncached. The site
+registers the service worker on the sign-in and code pages independently of
+notification permission. Once active, it generates a public starting screen
+for top-level, query-free navigations to `/` and `/open` only. It never stores
+server responses or sign-in state. [Chrome decides](https://web.dev/articles/install-criteria)
 when to offer an installation prompt based on HTTPS, the manifest, prior
 installation and user engagement. The browser menu may also offer a shortcut.
 
@@ -206,6 +208,7 @@ FunctionAppLogs
      outcome=tostring(e.outcome), status=toint(e.http_status)
 ```
 
+`entry` marks the start of the Functions HTTP handler, before authentication.
 `auth` includes key discovery (`keys_unavailable` on connection failure);
 `read` includes storage authentication and snapshot decoding. Both use
 status zero for internal work. `total` measures the API route and `handler`
@@ -226,16 +229,43 @@ identifier. Keep raw HTTP access logging disabled.
   (policy, binding and pin), `reevaluate_proof` (WebAuthn and final expiry)
   and `reevaluate_total`. A successful HTTP response may contain a denial:
   check the total outcome, not just the status. No proof is cached.
-* `approval.navigation`: `home` measures the initial page even without a
-  cookie; `open` measures the notification landing page and `resolve` its
-  subsequent POST. The landing page and signed-out home need no storage.
+* `approval.navigation`: `home` measures the server-rendered page even without
+  a cookie; `open` measures the notification landing GET when it reaches the
+  server and `resolve` the POST. The active worker can serve the public
+  landing page locally, so a notification may produce only `resolve`. The
+  landing page and signed-out home need no storage.
   Restoring a session reads a snapshot. Opening a review still atomically
   consumes the notification locator and creates a fresh challenge.
+* During synchronization `sync_identity` measures acquisition of the managed
+  identity token, outside `login_sync` and `register_sync`. `sync_headers`
+  measures the call through receipt of HTTP headers, including connection and
+  upstream processing. `sync_body` measures reading and decoding the reply.
+  These anonymous timings do not identify an individual request or separate
+  DNS, TLS, platform queueing and remote execution.
 
 These server timings start inside the Python handler, not when the person
 taps an icon. They cannot measure browser startup, network transit, platform
 queueing or process initialization. No HTML or approval state is cached for
 offline launch.
+
+## Checking launch behavior
+
+After the worker activates, the icon first displays a local connection status
+and navigates once to `/?launch` for the live page. A notification removes the
+fragment before submitting its locator once to `/open`. The worker does not
+handle the live page, POSTs, sign-in callbacks or APIs. After two seconds the
+starting screen offers connection guidance. If the browser reports it is
+offline, the screen asks the user to reconnect instead of sending or queuing
+anything. Returning online does not replay a request. First visits, disabled
+workers and the time before the browser starts the worker still depend on
+the browser and network. A connection failure during navigation can still
+produce the browser's own network error.
+
+With Python Playwright and Chromium available in the test environment, run
+`python -m tests.browser_launch` from the repository root. It uses an isolated
+mobile viewport and loopback server to hold the next response, measure first
+contentful paint, and check offline behavior and single submission. No real
+account, notification delivery or hosted instance is involved.
 
 ## Operations
 

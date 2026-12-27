@@ -30,6 +30,12 @@ JS, SCRIPT_HASH = asset("passkey.js")
 INSTALL, INSTALL_HASH = asset("install.js")
 PUSH_JS, PUSH_HASH = asset("subscribe.js")
 OPEN_JS, OPEN_HASH = asset("open.js")
+LAUNCH = json.dumps({
+    "css": CSS, "js": OPEN_JS,
+    "csp": "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://accounts.google.com; "
+           f"style-src {STYLE_HASH}; script-src {OPEN_HASH}",
+})
+WORKER = "const launch = " + LAUNCH + ";\n" + Path(__file__).with_name("sw.js").read_text(encoding="utf-8")
 
 STAGES = {
     "register": ("Checking the new passkey", "Kontrola nového přístupového klíče"),
@@ -118,7 +124,7 @@ def website(policy, state, google, push):
 
     @web.get("/sw.js")
     def worker():
-        return Path(__file__).with_name("sw.js").read_bytes(), {
+        return WORKER, {
             "Content-Type": "text/javascript", "Content-Security-Policy": "default-src 'none'; img-src 'self'",
         }
 
