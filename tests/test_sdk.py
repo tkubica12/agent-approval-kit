@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from flask import Flask
 
@@ -84,6 +84,43 @@ class Standalone(unittest.TestCase):
 
     def claim(self, request):
         return self.client.claim("worker", request["request_id"], **OPTIONS)
+
+    def test_prepare_waits_out_one_second_boundary_without_extending_expiry(self):
+        server = Mock(wraps=time)
+        server.time.return_value = 1900000000.25
+
+        def advance(seconds):
+            self.assertIsNone(self.state.store.read("installation"))
+            server.time.return_value += seconds
+
+        server.sleep.side_effect = advance
+        with patch("kit.api.time", server), patch("kit.store.time", server), patch("approval_kit.client.time") as sdk:
+            sdk.time.side_effect = lambda: server.time() + 1
+            pending = self.prepare()
+            self.assertEqual(self.prepare(), pending)
+            server.sleep.assert_called_once_with(0.75)
+            saved = self.trust.store.read(self.client.key)
+            task = self.state.request(pending["request_id"])
+            self.assertEqual(task["expires"], saved["expires"])
+            self.assertEqual(task["expires"] - server.time(), 300)
+            server.time.return_value = task["expires"]
+            self.assertIsNone(self.state.request(pending["request_id"]))
+            self.assertEqual(self.claim(pending), ("expired", None))
+
+    def test_prepare_rejects_if_clock_stays_early_or_gap_is_larger(self):
+        server = Mock(wraps=time)
+        server.time.return_value = 1900000000
+        server.sleep.return_value = None
+        with patch("kit.api.time", server), patch("kit.store.time", server), patch("approval_kit.client.time") as sdk:
+            sdk.time.return_value = server.time() + 1
+            with self.assertRaises(Unavailable):
+                self.prepare()
+            server.sleep.assert_called_once_with(1)
+            server.time.return_value -= 1
+            with self.assertRaises(Unavailable):
+                self.prepare()
+            self.assertEqual(server.sleep.call_count, 1)
+            self.assertIsNone(self.state.store.read("installation"))
 
     def test_restart_idempotence_and_racing_consumers(self):
         self.enroll()

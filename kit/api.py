@@ -8,7 +8,7 @@ from flask import Blueprint, g, request
 
 from approval_kit.client import EVALUATE, REQUESTS
 from approval_kit.proof import (
-    SlowDown, Unavailable, challenge_for, digest, encode, loads, require, timestamp, verify_proof,
+    TTL, SlowDown, Unavailable, challenge_for, digest, encode, loads, require, timestamp, verify_proof,
 )
 from . import diagnostics
 from .policy import SigningKeysUnavailable
@@ -109,6 +109,13 @@ def routes(policy, state, push=None):
                 return {"decision": False, "context": {"reason": "policy_denied", "next_action": "none"}}
             g.reevaluation = "approved"
             return result
+
+        # The consumer may have crossed the next whole second first. Wait outside
+        # the transaction; policy.match still checks the actual clock and deadline.
+        expires = ctx.get("expires")
+        now = time.time()
+        if type(expires) is int and now < expires - TTL <= now + 1:
+            time.sleep(expires - TTL - now)
 
         def decide(data, now):
             rule = policy.match(name, evaluation, now)

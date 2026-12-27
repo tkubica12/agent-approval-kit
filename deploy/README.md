@@ -191,6 +191,11 @@ reset a pin automatically or rely on logs as evidence of approval.
 
 ## Diagnosing task polling
 
+Keep the consumer and Kit clocks synchronized. If an initial evaluation
+arrives up to one second before its five-minute window opens, the Kit waits
+once before accessing storage. It then applies the same strict time check.
+The wait does not change the submitted deadline or repeat the request.
+
 Each authenticated status GET reads a fresh committed installation snapshot
 without a SQLite write transaction or Blob upload. A concurrent review may
 still be pending in that snapshot. Poll again at the advertised interval.
