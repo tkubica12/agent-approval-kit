@@ -30,26 +30,31 @@ sequenceDiagram
     Owner->>Kit: Open the bookmarked site
     Kit->>Google: Sign in with state, nonce and PKCE
     Google-->>Kit: Authorization code
+    opt Owner has multiple applications
+        Owner->>Kit: Choose an application
+        Kit->>Google: Sign in for the selected application
+        Google-->>Kit: Authorization code for the same account
+    end
     Kit->>Service: Verified ID token and login challenge
     Service-->>Kit: Registration challenge or existing pin
     opt No existing passkey
         Kit->>Owner: Create a passkey with user verification
         Owner-->>Kit: WebAuthn registration
         Kit->>Google: Confirm identity with a key-bound nonce
-        Google-->>Kit: Second authorization code
+        Google-->>Kit: Authorization code for registration
         Kit->>Service: ID token, challenge and registration
         Service-->>Kit: Independently verified public credential
     end
     Kit-->>Owner: Enter a code or pair notifications
 ```
 
-For each authorization code the Kit exchanges the code server-side. Both
-systems check Google's signature, issuer, audience, verified email, subject,
-time and nonce. The second nonce binds the key to a service-generated
-challenge, the installation, origin, application, service and owner. The
-service verifies WebAuthn itself, pins only the first credential and never
-takes a replacement key from a task. The Kit checks the returned public
-credential against its own result.
+The Kit exchanges each authorization code server-side. For every ID token
+sent to the service, both systems check Google's signature, issuer, audience,
+verified email, subject, time and nonce. The registration nonce binds the key
+to a service-generated challenge, the installation, origin, application,
+service and owner. The service verifies WebAuthn itself, pins only the first
+credential and never takes a replacement key from a task. The Kit checks the
+returned public credential against its own result.
 
 The service may have saved a key even if the reply or the Kit's final write
 failed. A **new sign-in**, not a reload of the callback, synchronizes that
@@ -68,20 +73,28 @@ sequenceDiagram
     Service->>Kit: Evaluate the frozen operation
     Kit-->>Service: Deny with a requestable hint
     Service->>Kit: Submit the bound access request
+    opt Eligible paired browser
+        Kit-->>Owner: Attempt generic Web Push alert
+    end
     Kit-->>Service: Task and code
     Service-->>Agent: Show code and expiry
-    alt Paired browser
-        Kit-->>Owner: Generic Web Push alert
-        Owner->>Kit: Open one request and compare the code
+    alt Open from notification
+        Owner->>Kit: Open one request
+        Kit-->>Owner: Show code for comparison
     else Manual
         Owner->>Kit: Enter the code at the trusted origin
     end
-    Kit-->>Owner: Exact fields, service, caller and expiry
+    Kit-->>Owner: Exact fields, service, caller fingerprint and expiry
     Owner->>Kit: Deny or sign one approval
-    Service->>Kit: Poll, then re-evaluate if approved
-    Kit-->>Service: Current decision and assertion if allowed
-    Service->>Service: Verify, consume once and recheck policy
-    Service-->>Agent: Result within the approved scope
+    Service->>Kit: Poll task status
+    opt Approved task
+        Service->>Kit: Re-evaluate with approval reference
+        Kit-->>Service: Current decision and assertion if allowed
+        opt Allowed and service verifies proof
+            Service->>Service: Consume once and recheck policy
+            Service-->>Agent: Result within the approved scope
+        end
+    end
 ```
 
 A plain denial creates no task. Submission must echo the denied evaluation.

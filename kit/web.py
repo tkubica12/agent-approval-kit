@@ -1,4 +1,4 @@
-"""Server-side, single-use OIDC flows and a code-only owner interface."""
+"""Single-use OIDC flows and owner reviews opened by code or notification."""
 
 import base64
 import hashlib

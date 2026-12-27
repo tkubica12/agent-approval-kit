@@ -22,7 +22,7 @@ broker, database server, push service or shared consumer database.
 
 Open the configured origin on a trusted device outside the agent's control.
 Use the allowlisted Google account and choose the application if prompted.
-Create a passkey and complete the second Google confirmation. No pending
+Create a passkey and confirm with the same Google account. No pending
 request, setup script or manual key transfer is needed. The site supports
 English and Czech; it requires an up-to-date browser with WebAuthn JSON support.
 Entering a code only opens a review. Deny unexpected requests.
@@ -43,9 +43,11 @@ alert is missing or stale, use the original manual code on the bookmarked site.
 
 ## Consumer SDK
 
-Copy `approval_kit/` and `LICENSE` from a pinned commit into the application's
-import root (including the Functions ZIP or Docker build context). Install
-`requirements-sdk.txt`. No Flask, Azure or database library is required by the SDK.
+Copy `approval_kit/`, [LICENSE](LICENSE) and [requirements-sdk.txt](requirements-sdk.txt)
+from the same pinned commit into the application's import root. Include the
+package and license in the Functions ZIP or Docker image. Run
+`python -m pip install -r requirements-sdk.txt` in the consumer environment.
+The SDK does not require Flask, Azure or a database library.
 
 ```python
 from approval_kit import Client, Trust
@@ -56,14 +58,16 @@ trust = Trust(private_store, origin="https://reviews.example.org",
 client = Client(trust, token=backend_token, resource_type="warehouse", resource_id="east")
 options = dict(operation="reserve", purpose="stock")
 pending = client.prepare(authenticated_caller, {"sku": "BOX-42", "count": 3}, **options)
-# Later, after the user has reviewed the operation:
+# Show pending["user_code"] and pending["expires_at"]. Poll later with the saved ID:
 scope_or_status, expires = client.claim(authenticated_caller, pending["request_id"], **options)
 ```
 
 Derive `authenticated_caller` from the validated principal, never a tool argument.
-`backend_token` is a no-argument callable returning a raw managed identity JWT
-or a dedicated local random token. Pass `base_url` only for a fixed internal
-route; the public origin remains the WebAuthn boundary. Handle `Busy`, `SlowDown`
+For managed identity, pass a no-argument callable returning the raw JWT as
+`backend_token`. For local token authentication, pass the raw token string.
+Use `base_url` only for a fixed internal route; the public origin remains the
+WebAuthn boundary. If `claim` returns `("pending", None)`, wait at least
+`pending["interval"]` seconds before polling again. Treat `Busy`, `SlowDown`
 and `Unavailable` as non-grants. Only a returned scope with an unexpired integer
 deadline is usable. Recheck current policy, resource versions and time immediately
 before executing exactly that scope. Consumption precedes execution: failure after
@@ -74,8 +78,10 @@ private store**. Pass the current JSON value or `initial` to `change`, roll back
 on exceptions, retry conflicts against fresh state, and return only a confirmed
 commit. The consumer retains one active snapshot per resource and owner. Never
 grant the Kit access to this store. Expose only a dedicated authenticated
-enrollment POST endpoint to the Kit, not to the agent. Call
-`trust.sync(challenge, id_token, registration=None)` and return its public result.
+enrollment POST endpoint to the Kit, not to the agent. For sign-in, call
+`trust.sync(challenge, id_token)`. When the Kit sends a `registration` object,
+pass it to `trust.sync(challenge, id_token, registration)`. Return the public
+result as JSON with HTTP 200 on success.
 Choose the trust configuration from your own allowlist. Reject other fields and
 oversized payloads, never log tokens, and do not expose this call as a tool.
 The Kit sends `X-Approval-Owner` as a routing hint, **not** an identity. On
@@ -119,7 +125,7 @@ consumer does not trust display text, a supplied key or a bare approval flag.
 
 * Google sign-in uses the code flow, PKCE, state and nonce with `openid email`.
   The allowlisted verified email bootstraps a pinned Google issuer and subject.
-  During registration, a second Google ID token binds the public credential to
+  During registration, a fresh Google ID token binds the public credential to
   a consumer-generated challenge and installation, application, audience, owner
   and origin. Both services independently check the registration, Google signature,
   allowed audience and identity. Neither can replace a pin through the web UI.
@@ -136,13 +142,14 @@ consumer does not trust display text, a supplied key or a bare approval flag.
   them again in the consumer. The caller fingerprint is a digest, not anonymization.
 * Requests and OIDC flows expire in five minutes, sessions in ten. The Kit rejects
   expired handles on read and removes expired records on writes and every two
-  minutes while running. Successful
-  review drops the displayed parameters immediately. Five code lookups per owner
-  per minute, five successful opens per request, twenty evaluations creating new
-  requests per application per five minutes and a five-second consumer poll
-  interval bound use. Terminal handles disappear at expiry. The consumer replaces
-  expired snapshots on the next prepare or scrubs them on claim; include idle
-  consumer stores in your retention policy. Pins survive cleanup and restarts.
+  minutes while running. Approval or denial immediately removes the displayed
+  parameters from the Kit's record. The SDK replaces an expired snapshot on the
+  next successful `prepare` or scrubs it on a matching `claim`. Include idle consumer
+  stores in your retention policy. Pins survive cleanup and restarts.
+* The Kit allows five review lookups per owner per minute, five successful opens
+  per request and twenty new request IDs per application per five minutes.
+  The SDK limits each resource and owner within an application to three new
+  requests in fifteen minutes and enforces a five-second poll interval.
 * This is for small groups. All Kit state shares one bounded transactional
   document; SQLite serializes writers and Blob uses conditional writes with
   conflict retries. Do not grant agents access to either store, sign-in session,
