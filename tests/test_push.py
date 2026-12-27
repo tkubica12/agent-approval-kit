@@ -75,7 +75,12 @@ class PushFlow(unittest.TestCase):
         self.pair()
         pending = self.prepare()
         link = self.payload()["link"]
-        page = self.open(link)
+        store = self.web.app.extensions["approval_state"].store
+        with patch.object(store, "update", wraps=store.update) as writes:
+            self.assertIn("/push/revoke", self.web.http.get("/").text)
+            writes.assert_not_called()
+            page = self.open(link)
+            self.assertEqual(writes.call_count, 1)
         self.assertEqual(page.status_code, 200)
         self.assertIn(pending["user_code"], page.text)
         self.assertIn("BOX-42", page.text)
@@ -87,7 +92,9 @@ class PushFlow(unittest.TestCase):
         bad = dict(fields, match="yes", credential=json.dumps(self.web.auth.credential(challenge, uv=False)))
         self.assertEqual(self.web.post("/approve", page, **bad).status_code, 403)
         self.assertEqual(self.web.post("/approve", page, match="yes", **fields).status_code, 200)
-        self.assertEqual(self.web.client.claim("worker", pending["request_id"], **OPTIONS)[0], SCOPE)
+        with patch.object(store, "update", side_effect=AssertionError):
+            self.assertEqual(self.web.client.claim("worker", pending["request_id"], **OPTIONS)[0], SCOPE)
+        self.transport.assert_called_once()
         self.assertEqual(self.web.client.claim("worker", pending["request_id"], **OPTIONS), ("consumed", None))
 
     def test_repeated_pending_during_notification_review_then_one_claim(self):

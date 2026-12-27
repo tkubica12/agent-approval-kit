@@ -173,19 +173,11 @@ def website(policy, state, google, push):
             return page("login")
         g.stage = "session"
 
-        def load(data, now):
-            if digest(sid()) not in data["sessions"]:
-                return None, None
-            session = session_for(data)
-            device = None
-            if "app" in session and "challenge" not in session:
-                device = data["devices"].get(device_key(policy, session), {}).get("id")
-            return session, device
-
-        session, device = state.run(load)
-        if not session:
+        data = state.snapshot()
+        if digest(sid()) not in data["sessions"]:
             diagnostics.record("session", "rejected")
             return page("login")
+        session = session_for(data)
         diagnostics.record("session", "ok")
         if "app" not in session:
             return page("choose", session=session, apps=apps_for(session["owner"]))
@@ -203,6 +195,7 @@ def website(policy, state, google, push):
                 "attestation": "none", "timeout": 120000,
             }
             return page("enroll", session=session, options=options)
+        device = data["devices"].get(device_key(policy, session), {}).get("id")
         return page("code", session=session, device=device)
 
     def assertion_options(credential, challenge):
@@ -276,22 +269,17 @@ def website(policy, state, google, push):
         require(push and re.fullmatch(r"[A-Za-z0-9_-]{32}", link))
         target = digest(link)
 
-        def resolve(data, now):
-            item = api.notified_item(policy, data, target)
-            app, owner = item["app"], item["owner"]
-            policy.match(app, item["evaluation"], now)
-            if digest(sid()) in data["sessions"]:
-                session = session_for(data, ready=True)
-                require((session["app"], session["owner"]) == (app, owner))
-                return None
-            return dict(app=app, owner=owner, target=target, identity=data["pins"][policy.pin_key(app, owner)]["identity"])
-
-        flow = state.run(resolve)
-        if flow:
-            diagnostics.begin("login_start")
-            g.stage = "login_start"
-            return start(flow)
-        return show_review(target=target)
+        data = state.snapshot()
+        item = api.notified_item(policy, data, target)
+        app, owner = item["app"], item["owner"]
+        policy.match(app, item["evaluation"], int(time.time()))
+        if digest(sid()) in data["sessions"]:
+            session = session_for(data, ready=True)
+            require((session["app"], session["owner"]) == (app, owner))
+            return show_review(target=target)
+        diagnostics.begin("login_start")
+        g.stage = "login_start"
+        return start(dict(app=app, owner=owner, target=target, identity=data["pins"][policy.pin_key(app, owner)]["identity"]))
 
     @web.post("/choose")
     def choose():
@@ -325,7 +313,7 @@ def website(policy, state, google, push):
         require(owner and flow.get("identity", identity) == identity and flow.get("owner", owner) == owner)
         user_key = "user:" + owner
         user = dict(email=claims["email"], identity=identity)
-        require(state.run(lambda data, now: data["pins"].get(user_key, user)) == user)
+        require(state.snapshot()["pins"].get(user_key, user) == user)
         names = apps_for(owner)
         require(names)
         name = flow.get("app") or (names[0] if len(names) == 1 else None)

@@ -14,10 +14,12 @@ from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, Re
 from azure.functions import HttpRequest
 
 from approval_kit import Unavailable
-from kit import create_app
+from approval_kit.client import EVALUATE
+from approval_kit.proof import challenge_for, digest, encode, registered
+from kit import api, create_app
 from kit.policy import Policy
 from kit.store import BlobStore
-from tests.fixtures import CLIENT, ORIGIN, Identity, registry
+from tests.fixtures import CLIENT, EMAIL, ORIGIN, Authenticator, Identity, registry
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "deploy" / "registry.example.json"
 
@@ -28,6 +30,8 @@ class Azure(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), patch("logging.error"):
             import function_app
         cls.functions = function_app
+        cls.handler = staticmethod(next(f.get_user_function() for f in function_app.app.get_functions()
+                                        if f.get_function_name() == "approval_http"))
 
     def test_managed_identity_acl(self):
         policy = Policy(ORIGIN, json.loads(EXAMPLE.read_text("utf-8")), azure=True)
@@ -124,12 +128,9 @@ class Azure(unittest.TestCase):
         item = dict(id=key, status="pending", app="warehouse", expires=int(time.time()) + 120, code="ABCD2345")
         stream = blob.download_blob.return_value
         stream.readall.side_effect = lambda: json.dumps({"requests": {key: item}}).encode()
-        handler = next(f.get_user_function() for f in function_app.app.get_functions()
-                       if f.get_function_name() == "approval_http")
-
         def get(auth=jwt):
-            return handler(HttpRequest("GET", ORIGIN + "/access/v1/requests/" + key,
-                                       headers={"Authorization": "Bearer " + auth}, body=b""))
+            return self.handler(HttpRequest("GET", ORIGIN + "/access/v1/requests/" + key,
+                                            headers={"Authorization": "Bearer " + auth}, body=b""))
 
         with patch.object(function_app, "site", app), patch("urllib.request.build_opener") as opener, \
                 self.assertLogs("approval", "WARNING") as logs:
@@ -168,4 +169,74 @@ class Azure(unittest.TestCase):
         self.assertTrue({("auth", "keys_unavailable"), ("read", "error"), ("total", "pending"),
                          ("total", "approved"), ("handler", "ok")}.issubset({(e["stage"], e["outcome"]) for e in events}))
         for marker in (key, jwt, "warehouse", "ABCD2345", "ABCD-2345", "private-", ORIGIN, acl["tenant_id"]):
+            self.assertNotIn(marker, str(logs.output))
+
+    def test_navigation_and_proof_timings_are_anonymous_and_fail_closed(self):
+        token, config = registry()
+        policy = Policy(ORIGIN, config, azure=False)
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict(KIT_ORIGIN=ORIGIN, KIT_DB=str(Path(temp, "kit.db")), KIT_GOOGLE_CLIENT_ID=CLIENT,
+                       KIT_GOOGLE_CLIENT_SECRET="test-only", KIT_CONFIG=json.dumps(config))
+            with patch.dict(os.environ, env, clear=True):
+                app = create_app()
+        blob = Mock()
+        store = BlobStore.__new__(BlobStore)
+        store.container = Mock()
+        store.container.get_blob_client.return_value = blob
+        app.extensions["approval_state"].store = store
+        key = secrets.token_urlsafe(24)
+        now = int(time.time())
+        ctx = dict(app_id="warehouse", owner="owner", audience="inventory", purpose="stock",
+                   request_id=key, expires=now + 120,
+                   authorization_details=[dict(type="reserve", parameters=dict(sku="private-sku", count=3))])
+        evaluation = dict(subject=dict(type="principal", id=digest("worker")), action=dict(name="reserve"),
+                          resource=dict(type="warehouse", id="east"), context=ctx)
+        auth = Authenticator()
+        nonce = secrets.token_urlsafe(32)
+        credential = registered(auth.credential(nonce, register=True), nonce, ORIGIN)
+        challenge = encode(challenge_for(ORIGIN, evaluation, nonce))
+        proof = dict(nonce=nonce, assertion=auth.credential(challenge))
+        item = dict(id=key, status="approved", app="warehouse", owner="owner", expires=ctx["expires"],
+                    approval=secrets.token_urlsafe(24), proof=proof, fingerprint=digest(evaluation),
+                    rule=digest(policy.match("warehouse", evaluation, now)))
+        data = dict(requests={key: item}, sessions={}, flows={}, rates={},
+                    pins={policy.pin_key("warehouse", "owner"): dict(email=EMAIL, credential=credential)})
+        blob.download_blob.return_value.readall.side_effect = lambda: json.dumps(data).encode()
+        reference = api.approval(item)
+
+        def evaluate():
+            return self.handler(HttpRequest("POST", ORIGIN + EVALUATE,
+                                            headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                                            body=json.dumps(dict(evaluation, context=dict(ctx, approval=reference))).encode()))
+
+        with patch.object(self.functions, "site", app), self.assertLogs("approval", "WARNING") as logs:
+            for path in ("/", "/open?private-query"):
+                response = self.handler(HttpRequest("GET", ORIGIN + path, body=b""))
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+            blob.download_blob.assert_not_called()
+            for _ in range(3):
+                self.assertEqual(json.loads(evaluate().get_body()), {"decision": True, "context": {"proof": proof}})
+            self.assertEqual(blob.download_blob.call_count, 3)
+            proof["nonce"] = secrets.token_urlsafe(32)
+            rejected = json.loads(evaluate().get_body())
+            self.assertIs(rejected["decision"], False)
+            self.assertNotIn("proof", rejected["context"])
+            blob.download_blob.side_effect = TimeoutError("private-storage")
+            with self.assertLogs(level="ERROR"):
+                failure = evaluate()
+            self.assertEqual(failure.status_code, 503)
+            self.assertNotIn(b"proof", failure.get_body())
+        blob.upload_blob.assert_not_called()
+        events = [json.loads(record.getMessage()) for record in logs.records]
+        for event in events:
+            self.assertEqual(event.keys(), {"event", "component", "stage", "outcome", "http_status", "duration_ms"})
+            self.assertGreaterEqual(event["duration_ms"], 0)
+        self.assertEqual([e["stage"] for e in events if e["event"] == "approval.navigation"], ["home", "open"])
+        phases = {(e["stage"], e["outcome"]) for e in events if e["event"] == "approval.evaluate"}
+        self.assertTrue({("auth", "ok"), ("reevaluate_read", "error"), ("reevaluate_check", "ok"),
+                         ("reevaluate_proof", "denied"), ("reevaluate_total", "approved"),
+                         ("handler", "error")}.issubset(phases))
+        for marker in (key, token, "warehouse", EMAIL, ORIGIN, "private-", nonce, item["approval"], challenge,
+                       proof["assertion"]["response"]["signature"]):
             self.assertNotIn(marker, str(logs.output))

@@ -41,13 +41,20 @@ def record(stage, outcome, status=0, *, started=None):
     _emit(data)
 
 
-def poll(stage, outcome, started, status=0):
-    if (stage not in ("auth", "read", "total", "handler")
+TIMINGS = {
+    "approval.poll": ("auth", "read", "total", "handler"),
+    "approval.evaluate": ("auth", "handler", "reevaluate_read", "reevaluate_check", "reevaluate_proof", "reevaluate_total"),
+    "approval.navigation": ("home", "open", "resolve"),
+}
+
+
+def timing(event, stage, outcome, started, status=0):
+    if (stage not in TIMINGS.get(event, ())
             or outcome not in ("ok", "pending", "approved", "denied", "unavailable", "rejected",
                                "keys_unavailable", "error")
-            or type(status) is not int or status not in (0, 200, 401, 403, 404, 429, 503)):
+            or type(status) is not int or status not in (0, 200, 303, 400, 401, 403, 404, 409, 413, 429, 503)):
         return
-    _emit(dict(event="approval.poll", component="kit", stage=stage, outcome=outcome, http_status=status,
+    _emit(dict(event=event, component="kit", stage=stage, outcome=outcome, http_status=status,
                duration_ms=max(0, int((time.monotonic() - started) * 1000))))
 
 

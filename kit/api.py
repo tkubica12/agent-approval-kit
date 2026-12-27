@@ -32,14 +32,42 @@ def task(origin, item):
     return result
 
 
+def reevaluate(policy, state, name, evaluation, reference):
+    stage, outcome = "reevaluate_read", "error"
+    started = time.monotonic()
+    try:
+        data = state.snapshot()
+        diagnostics.timing("approval.evaluate", stage, "ok", started)
+        stage, started = "reevaluate_check", time.monotonic()
+        now = time.time()
+        rule = policy.match(name, evaluation, now)
+        ctx = evaluation["context"]
+        item = data["requests"].get(ctx["request_id"])
+        require(item and item["id"] == ctx["request_id"] and item["app"] == name and item["owner"] == ctx["owner"])
+        require(item["fingerprint"] == digest(evaluation) and item["rule"] == digest(rule))
+        require(item["status"] == "approved" and item["expires"] == ctx["expires"] and reference == approval(item))
+        pin = data["pins"].get(policy.pin_key(name, ctx["owner"]))
+        require(pin and pin.get("credential") and pin["email"] == policy.users[ctx["owner"]]["email"].lower())
+        diagnostics.timing("approval.evaluate", stage, "ok", started)
+        stage, started = "reevaluate_proof", time.monotonic()
+        verify_proof(policy.origin, evaluation, item["proof"], pin["credential"])
+        require(time.time() < item["expires"])
+        outcome = "ok"
+        return {"decision": True, "context": {"proof": item["proof"]}}
+    except Unavailable:
+        outcome = "denied"
+        raise
+    finally:
+        diagnostics.timing("approval.evaluate", stage, outcome, started)
+
+
 def routes(policy, state, push=None):
     api = Blueprint("api", __name__)
 
     @api.before_request
     def authenticate():
-        polling = request.endpoint == "api.poll"
-        if polling:
-            g.poll_started = time.monotonic()
+        event = {"api.poll": "approval.poll", "api.evaluate": "approval.evaluate"}.get(request.endpoint)
+        g.api_started = time.monotonic()
         outcome = "error"
         try:
             g.application = policy.authenticate(request.headers.get("Authorization"))
@@ -48,15 +76,17 @@ def routes(policy, state, push=None):
             outcome = "keys_unavailable" if isinstance(exc, SigningKeysUnavailable) else "rejected"
             return {"error": "unauthorized"}, 401, {"WWW-Authenticate": "Bearer"}
         finally:
-            if polling:
-                diagnostics.poll("auth", outcome, g.poll_started)
+            if event:
+                diagnostics.timing(event, "auth", outcome, g.api_started)
 
     @api.after_request
     def completed(response):
-        if "poll_started" in g:
+        if request.endpoint == "api.poll":
             status = response.status_code
             outcome = {401: "rejected", 403: "unavailable"}.get(status, "error")
-            diagnostics.poll("total", getattr(g, "poll_status", outcome), g.poll_started, status)
+            diagnostics.timing("approval.poll", "total", getattr(g, "poll_status", outcome), g.api_started, status)
+        elif "reevaluation" in g:
+            diagnostics.timing("approval.evaluate", "reevaluate_total", g.reevaluation, g.api_started, response.status_code)
         return response
 
     def body():
@@ -69,27 +99,28 @@ def routes(policy, state, push=None):
         evaluation = body()
         ctx = evaluation.get("context")
         require(isinstance(ctx, dict))
-        reevaluate = "approval" in ctx
-        reference = ctx.pop("approval", None)
+        if "approval" in ctx:
+            reference = ctx.pop("approval")
+            g.reevaluation = "error"
+            try:
+                result = reevaluate(policy, state, name, evaluation, reference)
+            except Unavailable:
+                g.reevaluation = "denied"
+                return {"decision": False, "context": {"reason": "policy_denied", "next_action": "none"}}
+            g.reevaluation = "approved"
+            return result
 
         def decide(data, now):
             rule = policy.match(name, evaluation, now)
             request_id = ctx["request_id"]
             item = data["requests"].get(request_id)
             if not item:
-                require(not reevaluate)
                 charge(data, "issue:" + name, now, 20, 300)
                 item = dict(id=request_id, app=name, expires=ctx["expires"], owner=ctx["owner"],
                             evaluation_id=secrets.token_urlsafe(24), fingerprint=digest(evaluation),
                             rule=digest(rule), status="evaluated")
                 data["requests"][request_id] = item
             require(item["app"] == name and item["fingerprint"] == digest(evaluation) and item["rule"] == digest(rule))
-            if reevaluate:
-                require(item["status"] == "approved" and reference == approval(item))
-                pin = data["pins"].get(policy.pin_key(name, ctx["owner"]))
-                require(pin and pin.get("credential") and pin["email"] == policy.users[ctx["owner"]]["email"].lower())
-                verify_proof(policy.origin, evaluation, item["proof"], pin["credential"])
-                return {"decision": True, "context": {"proof": item["proof"]}}
             require(item["status"] != "denied")
             return {"decision": False, "context": {
                 "evaluation_id": item["evaluation_id"], "reason": "approval_required",
@@ -138,7 +169,7 @@ def routes(policy, state, push=None):
             item = state.request(key)
             outcome = "ok"
         finally:
-            diagnostics.poll("read", outcome, started)
+            diagnostics.timing("approval.poll", "read", outcome, started)
         require(item and item["app"] == g.application and item["id"] == key)
         reply = task(policy.origin, item)
         g.poll_status = item["status"]

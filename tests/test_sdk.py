@@ -13,6 +13,7 @@ from unittest.mock import patch
 from flask import Flask
 
 from approval_kit import Busy, Client, SlowDown, Trust, Unavailable
+from approval_kit.client import EVALUATE
 from approval_kit.proof import (
     challenge_for, encode, enrollment_nonce, login_nonce, registered, verify_proof,
 )
@@ -133,6 +134,54 @@ class Standalone(unittest.TestCase):
             self.assertIn(key, store.read("installation")["requests"])
             self.state.cleanup()
             self.assertNotIn(key, store.read("installation")["requests"])
+
+    def test_repeated_proof_during_writer_never_spends_the_consumer_record(self):
+        self.enroll()
+        request = self.prepare()
+        self.approve(request)
+        evaluation = self.trust.store.read(self.client.key)["evaluation"]
+        evaluation["context"]["approval"] = self._call_task(request["request_id"])["result"]["approval"]
+        store = self.state.store
+        with closing(sqlite3.connect(self.shared)) as writer, patch.object(store, "update", side_effect=AssertionError):
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE records SET value='{}' WHERE key='installation'")
+            with ThreadPoolExecutor(4) as pool:
+                results = list(pool.map(lambda _: self.client._call(EVALUATE, evaluation), range(4)))
+            self.assertTrue(results[0]["decision"])
+            self.assertIn("proof", results[0]["context"])
+            self.assertEqual(results, [results[0]] * 4)
+            self.assertEqual(self.claim(request)[0], SCOPE)
+            self.assertEqual(self.claim(request), ("consumed", None))
+            writer.rollback()
+
+    def test_proof_requires_fresh_policy_reference_key_and_deadline(self):
+        self.enroll()
+        request = self.prepare()
+        self.approve(request)
+        evaluation = self.trust.store.read(self.client.key)["evaluation"]
+        ctx = evaluation["context"]
+        ctx["approval"] = self._call_task(request["request_id"])["result"]["approval"]
+
+        def rejected(proposal):
+            result = self.client._call(EVALUATE, proposal)
+            self.assertIs(result["decision"], False)
+            self.assertNotIn("proof", result["context"])
+            self.assertNotIn("access_request", result["context"])
+
+        self.assertTrue(self.client._call(EVALUATE, evaluation)["decision"])
+        for field, value in (("approval", None), ("approval", dict(ctx["approval"], id="other")),
+                             ("owner", "other"), ("request_id", secrets.token_urlsafe(24))):
+            rejected(dict(evaluation, context=dict(ctx, **{field: value})))
+        altered = copy.deepcopy(evaluation)
+        altered["context"]["authorization_details"][0]["parameters"]["count"] += 1
+        rejected(altered)
+        with patch.dict(self.policy.rules["warehouse", "warehouse", "east"]["operations"], {}, clear=True):
+            rejected(evaluation)
+        with patch("kit.api.time") as clock:
+            clock.time.side_effect = [ctx["expires"] - 1, ctx["expires"]]
+            rejected(evaluation)
+        self.state.run(lambda data, now: data["pins"].clear())
+        rejected(evaluation)
 
     def test_enrollment_rejects_substitution_and_identity_changes(self):
         pending = self.begin()

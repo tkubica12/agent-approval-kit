@@ -188,7 +188,7 @@ Each process caches only the configured tenant's public signing key set for
 up to five minutes. It verifies the token and application ACL on every call.
 Unknown key IDs can trigger a refresh after a five-second cooldown. A failed
 refresh does not authorize a token using an expired key set. Key discovery
-uses a two-second socket timeout. Status downloads use a two-second connect
+uses a two-second socket timeout. Read-only snapshots use a two-second connect
 and three-second read timeout with no storage pipeline retry backoff. These
 are per-operation limits, not an end-to-end deadline.
 
@@ -213,6 +213,29 @@ the enclosing Functions invocation including the WSGI bridge. These timings
 overlap; do not add them. Neither measures cold start, queueing before Python
 or delivery back to the consumer. A consumer-side error alone cannot identify
 the failing phase or establish what HTTP status the Kit returned.
+
+## Diagnosing re-evaluation and app launch
+
+Use the same aggregation with `approval.evaluate` or `approval.navigation`
+in both event filters. Neither event includes a task, account or session
+identifier. Keep raw HTTP access logging disabled.
+
+* `approval.evaluate`: `auth` and `handler` cover both initial and subsequent
+  evaluations. After an authenticated request presents an approval, the Kit
+  times `reevaluate_read` (one committed snapshot), `reevaluate_check`
+  (policy, binding and pin), `reevaluate_proof` (WebAuthn and final expiry)
+  and `reevaluate_total`. A successful HTTP response may contain a denial:
+  check the total outcome, not just the status. No proof is cached.
+* `approval.navigation`: `home` measures the initial page even without a
+  cookie; `open` measures the notification landing page and `resolve` its
+  subsequent POST. The landing page and signed-out home need no storage.
+  Restoring a session reads a snapshot. Opening a review still atomically
+  consumes the notification locator and creates a fresh challenge.
+
+These server timings start inside the Python handler, not when the person
+taps an icon. They cannot measure browser startup, network transit, platform
+queueing or process initialization. No HTML or approval state is cached for
+offline launch.
 
 ## Operations
 

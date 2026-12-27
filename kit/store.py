@@ -49,7 +49,7 @@ class BlobStore:
         blob = self.container.get_blob_client(key + ".json")
         try:
             # A normal SDK retry delay alone can exceed the caller's 10 s timeout.
-            # The caller already polls again; never fall back to a stale snapshot.
+            # Never fall back to a stale snapshot.
             stream = blob.download_blob(retry_total=0, connection_timeout=2, read_timeout=3)
             return loads(stream.readall())
         except ResourceNotFoundError as exc:
@@ -99,23 +99,38 @@ class State:
             return item
         return None
 
+    @staticmethod
+    def _live(data, now):
+        data.setdefault("devices", {})
+        for bucket in ("sessions", "flows", "requests", "devices"):
+            data[bucket] = {k: v for k, v in data[bucket].items() if v["expires"] > now}
+        for session in data["sessions"].values():
+            if "pair" in session and session["pair"]["expires"] <= now:
+                del session["pair"]
+        data["rates"] = {k: v for k, v in data["rates"].items() if v[-1] > now - 900}
+        return data
+
+    def snapshot(self):
+        """One committed version, filtered after I/O. Only writers persist cleanup."""
+        data = self.store.read("installation")
+        if data is None:
+            data = self._empty()
+        return self._live(data, int(time.time()))
+
+    @staticmethod
+    def _empty():
+        return {k: {} for k in ("sessions", "flows", "requests", "rates", "pins")}
+
     def run(self, operation):
         result = None
 
         def change(data):
             nonlocal result
             now = int(time.time())
-            data.setdefault("devices", {})
-            for bucket in ("sessions", "flows", "requests", "devices"):
-                data[bucket] = {k: v for k, v in data[bucket].items() if v["expires"] > now}
-            for session in data["sessions"].values():
-                if "pair" in session and session["pair"]["expires"] <= now:
-                    del session["pair"]
-            data["rates"] = {k: v for k, v in data["rates"].items() if v[-1] > now - 900}
-            result = operation(data, now)
+            result = operation(self._live(data, now), now)
             return data
 
-        self.store.update("installation", change, {k: {} for k in ("sessions", "flows", "requests", "rates", "pins")})
+        self.store.update("installation", change, self._empty())
         return result
 
     def cleanup(self):

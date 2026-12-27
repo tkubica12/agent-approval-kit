@@ -8,7 +8,7 @@ from urllib.parse import unquote_to_bytes, urlsplit
 import azure.functions as func
 
 from approval_kit import Unavailable
-from approval_kit.client import REQUESTS
+from approval_kit.client import EVALUATE, REQUESTS
 from kit import create_app, diagnostics
 
 
@@ -53,7 +53,15 @@ except (KeyError, TypeError, ValueError, AttributeError, Unavailable):
 @app.route(route="{*path}", methods=["GET", "POST"])
 def approval_http(req: func.HttpRequest) -> func.HttpResponse:
     started = time.monotonic()
-    polling = req.method == "GET" and urlsplit(req.url).path.startswith(REQUESTS + "/")
+    path = urlsplit(req.url).path
+    timing = {
+        ("GET", "/"): ("approval.navigation", "home"),
+        ("GET", "/open"): ("approval.navigation", "open"),
+        ("POST", "/open"): ("approval.navigation", "resolve"),
+        ("POST", EVALUATE): ("approval.evaluate", "handler"),
+    }.get((req.method, path))
+    if req.method == "GET" and path.startswith(REQUESTS + "/"):
+        timing = "approval.poll", "handler"
     status = 0
     try:
         if site is None:
@@ -64,9 +72,9 @@ def approval_http(req: func.HttpRequest) -> func.HttpResponse:
         status = response.status_code
         return response
     finally:
-        if polling:
-            outcome = "ok" if status == 200 else "rejected" if 400 <= status < 500 else "error"
-            diagnostics.poll("handler", outcome, started, status)
+        if timing:
+            outcome = "ok" if status in (200, 303) else "rejected" if 400 <= status < 500 else "error"
+            diagnostics.timing(*timing, outcome, started, status)
 
 
 @app.timer_trigger(schedule="0 */2 * * * *", arg_name="timer", use_monitor=False)

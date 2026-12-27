@@ -100,6 +100,12 @@ search, OAuth grant or CIBA flow.
    the consumer verifies the WebAuthn assertion against its own anchor and original
    snapshot, then conditionally spends that snapshot.
 
+If a response is lost, the same authenticated service can retrieve the proof
+again before expiry. Re-evaluation reads a fresh snapshot, checks the current
+rule, exact request, approval reference, pinned key and signature, and does not
+send a new notification. This is not permission to repeat a side effect: the
+consumer's private record can still be consumed only once.
+
 `context.authorization_details` uses [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)
 style typed objects: exactly one `{type, parameters}` per request. The type
 matches `action.name`. This local profile binds all context, the subject digest,
