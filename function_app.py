@@ -78,7 +78,7 @@ def approval_http(req: func.HttpRequest) -> func.HttpResponse:
             diagnostics.timing(*timing, outcome, started, status)
 
 
-@app.timer_trigger(schedule="0 */2 * * * *", arg_name="timer", use_monitor=False)
+@app.timer_trigger(schedule="0 0 3 * * *", arg_name="timer", use_monitor=False)
 def cleanup(timer: func.TimerRequest) -> None:
     if site is not None:
         site.extensions["approval_state"].cleanup()

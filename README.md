@@ -158,11 +158,12 @@ consumer does not trust display text, a supplied key or a bare approval flag.
   Bind larger objects through a digest plus human-reviewable metadata and verify
   them again in the consumer. The caller fingerprint is a digest, not anonymization.
 * Requests and OIDC flows expire in five minutes, sessions in ten. The Kit rejects
-  expired handles on read and removes expired records on writes and every two
-  minutes while running. Approval or denial immediately removes the displayed
-  parameters from the Kit's record. The SDK replaces an expired snapshot on the
-  next successful `prepare` or scrubs it on a matching `claim`. Include idle consumer
-  stores in your retention policy. Pins survive cleanup and restarts.
+  expired handles on read and removes expired records on writes and via a daily
+  cleanup timer (03:00 UTC on Azure Functions; periodically in the local server).
+  Approval or denial immediately removes the displayed parameters from the Kit's
+  record. The SDK replaces an expired snapshot on the next successful `prepare` or
+  scrubs it on a matching `claim`. Include idle consumer stores in your retention
+  policy. Pins survive cleanup and restarts.
 * The Kit allows five review lookups per owner per minute, five successful opens
   per request and twenty new request IDs per application per five minutes.
   The SDK limits each resource and owner within an application to three new

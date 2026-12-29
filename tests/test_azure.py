@@ -30,8 +30,9 @@ class Azure(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), patch("logging.error"):
             import function_app
         cls.functions = function_app
-        cls.handler = staticmethod(next(f.get_user_function() for f in function_app.app.get_functions()
-                                        if f.get_function_name() == "approval_http"))
+        registered = {f.get_function_name(): f for f in function_app.app.get_functions()}
+        cls.handler = staticmethod(registered["approval_http"].get_user_function())
+        cls.cleanup_fn = registered["cleanup"]
 
     def test_managed_identity_acl(self):
         policy = Policy(ORIGIN, json.loads(EXAMPLE.read_text("utf-8")), azure=True)
@@ -241,3 +242,36 @@ class Azure(unittest.TestCase):
         for marker in (key, token, "warehouse", EMAIL, ORIGIN, "private-", nonce, item["approval"], challenge,
                        proof["assertion"]["response"]["signature"]):
             self.assertNotIn(marker, str(logs.output))
+
+    def test_cleanup_timer_schedule_is_daily_and_prunes_expired_records(self):
+        bindings = [binding.get_dict_repr() for binding in self.cleanup_fn.get_bindings()]
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(bindings[0]["type"], "timerTrigger")
+        self.assertEqual(bindings[0]["schedule"], "0 0 3 * * *")
+        self.assertIs(bindings[0]["useMonitor"], False)
+
+        handler = self.cleanup_fn.get_user_function()
+        with patch.object(self.functions, "site", None):
+            handler(None)
+
+        with tempfile.TemporaryDirectory() as temp:
+            env = dict(KIT_ORIGIN=ORIGIN, KIT_DB=str(Path(temp, "kit.db")), KIT_GOOGLE_CLIENT_ID=CLIENT,
+                       KIT_GOOGLE_CLIENT_SECRET="test-only", KIT_CONFIG=json.dumps(registry()[1]))
+            with patch.dict(os.environ, env, clear=True):
+                app = create_app()
+            state = app.extensions["approval_state"]
+            now = int(time.time())
+            state.store.update(
+                "installation",
+                lambda data: dict(
+                    data,
+                    requests={"stale": {"expires": now - 1}, "live": {"expires": now + 300}},
+                    pins={"warehouse:owner": {"email": EMAIL}},
+                ),
+                state._empty(),
+            )
+            with patch.object(self.functions, "site", app):
+                handler(None)
+            stored = state.store.read("installation")
+            self.assertEqual(list(stored["requests"].keys()), ["live"])
+            self.assertIn("warehouse:owner", stored["pins"])
