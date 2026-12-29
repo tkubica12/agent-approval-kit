@@ -141,14 +141,16 @@ access to that dedicated secret only. Validate delivery separately; browser
 and provider support varies. Invalid settings disable notifications, never
 the manual review requirement.
 
-One browser per owner and application can be paired for up to 90 days. A push
-subscription endpoint cannot be shared across owners or applications. Pairing
-requires a signed-in owner, browser permission and a fresh assertion from the
-existing passkey. The Kit stores the sensitive subscription in private state.
-Revoke it from the code page, even on a different device. Sign-out alone does
-not revoke it. Disable the browser permission separately if needed. Revoke
-before changing the VAPID key or moving to another browser; remove the old
-browser subscription through site settings before pairing with the new key.
+One browser per owner can be paired for up to 90 days and receives generic
+alerts for all of that owner's ready applications. A push subscription endpoint
+cannot be shared across different owners. Pairing requires a signed-in owner
+with at least one ready application, browser permission and a fresh assertion
+from one of the owner's registered passkeys. The Kit stores the sensitive
+subscription and its verifying pin binding in private state. Revoke it from
+the code page, even on a different device. Sign-out alone does not revoke it.
+Disable the browser permission separately if needed. Revoke before changing
+the VAPID key or moving to another browser; remove the old browser
+subscription through site settings before pairing with the new key.
 
 The provider sees routing and timing metadata. The lock screen can reveal that
 a review exists. Only a generic message is shown. The encrypted locator expires

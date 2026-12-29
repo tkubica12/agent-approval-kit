@@ -21,10 +21,15 @@ runs the same Python application on a single host. Neither needs a message
 broker, database server, push service or shared consumer database.
 
 Open the configured origin on a trusted device outside the agent's control.
-Use the allowlisted Google account and choose the application if prompted.
-Create a passkey and confirm with the same Google account. No pending
-request, setup script or manual key transfer is needed. The site supports
-English and Czech; it requires an up-to-date browser with WebAuthn JSON support.
+Sign in with the allowlisted Google account. On your first visit, choose an
+application if more than one is configured, create a passkey and confirm with
+the same Google account. No pending request, setup script or manual key
+transfer is needed. Once at least one application has a passkey, future
+sign-ins open the code page directly without choosing an application; entering
+a code matches across all of your ready applications, and additional
+applications can be set up or synced from the same page. Each application
+still verifies only its own pinned passkey. The site supports English and
+Czech; it requires an up-to-date browser with WebAuthn JSON support.
 Entering a code only opens a review. Deny unexpected requests.
 
 On Android, open the site in Chrome and choose **Add to Home screen → Install**
@@ -35,11 +40,14 @@ screen shows connection progress even on a slow network. Sign-in and review
 always require a live connection.
 
 With [optional Web Push](deploy/README.md#optional-web-push), select **Set up
-notifications** on the code page, allow notifications and confirm with your
-existing passkey. Tap a generic alert, sign in if needed and **compare** the
-displayed code with the code in your conversation. Check the operation as well,
-then confirm the match and sign with your passkey. No typing is needed. If an
-alert is missing or stale, use the original manual code on the bookmarked site.
+notifications** on the code page, allow notifications and confirm with one of
+your passkeys. One paired browser receives generic alerts for all of your ready
+applications. Tap a generic alert to open the review directly if signed in (or
+after one Google sign-in if signed out), **compare** the displayed code with
+the code in your conversation, check the application and operation, then
+confirm the match and sign with that application's passkey. No typing is
+needed. If an alert is missing or stale, use the original manual code on the
+bookmarked site.
 
 ## Consumer SDK
 

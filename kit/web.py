@@ -15,7 +15,7 @@ from approval_kit.proof import (
     NONCE, TTL, Unavailable, decode, digest, encode, enrollment_nonce, google_claims, loads, registered, require, timestamp,
 )
 from . import api, diagnostics, oidc
-from .push import device_key
+from .push import device_for, device_key
 from .store import charge
 
 
@@ -109,9 +109,6 @@ def website(policy, state, google, push):
         response.set_cookie(cookie, value, secure=secure, httponly=True, samesite="Lax", max_age=600)
         return response
 
-    def apps_for(owner):
-        return sorted({key[0] for key, resource in policy.rules.items() if resource["owner"] == owner})
-
     @web.get("/manifest.webmanifest")
     def manifest():
         return Path(__file__).with_name("manifest.webmanifest").read_bytes(), {"Content-Type": "application/manifest+json"}
@@ -133,18 +130,22 @@ def website(policy, state, google, push):
         require(session and session["owner"] in policy.users)
         if "diagnostic_id" in g:
             diagnostics.restore(session)
-        require(policy.users[session["owner"]]["email"].lower() == session["email"])
+        owner = session["owner"]
+        require(policy.users[owner]["email"].lower() == session["email"])
+        user = data["pins"].get("user:" + owner)
+        require(user and user["identity"] == session["identity"] and user["email"] == session["email"])
         if post:
             require(request.form.get("csrf") == session["csrf"])
         if "app" in session:
-            name, owner = session["app"], session["owner"]
-            require(name in apps_for(owner))
+            name = session["app"]
+            require(name in policy.apps_for(owner))
             pin = data["pins"].get(policy.pin_key(name, owner))
-            require(pin and pin["identity"] == session["identity"] and pin["issuer"] == session["issuer"])
-            if ready:
-                require("credential" in pin and "challenge" not in session)
-        else:
+            require(pin and pin["identity"] == session["identity"] and pin["issuer"] == session["issuer"]
+                    and pin["email"] == session["email"])
+            require("challenge" in session and "credential" not in pin)
             require(not ready)
+        elif ready:
+            require("challenge" not in session and policy.registered_apps(data, owner, identity=session["identity"]))
         return session
 
     @web.before_request
@@ -173,6 +174,18 @@ def website(policy, state, google, push):
             diagnostics.record(g.event, outcome, status)
         return response
 
+    def app_status(data, session):
+        owner, identity = session["owner"], session["identity"]
+        configured = policy.apps_for(owner)
+        ready = [name for name in configured if policy.pin_for(data, name, owner, identity=identity)]
+        pending = [name for name in configured if name not in ready]
+        device = device_for(policy, data, owner)
+        return device["id"] if device else None, ready, pending
+
+    def code_page(data, session, *, invalid=False):
+        device_id, ready, pending = app_status(data, session)
+        return page("code", session=session, device=device_id, ready=ready, pending=pending, invalid=invalid)
+
     @web.get("/")
     def home():
         if not sid():
@@ -185,8 +198,6 @@ def website(policy, state, google, push):
             return page("login")
         session = session_for(data)
         diagnostics.record("session", "ok")
-        if "app" not in session:
-            return page("choose", session=session, apps=apps_for(session["owner"]))
         if "target" in session:
             return show_review(target=session["target"], resumed=True)
         if "challenge" in session:
@@ -201,12 +212,13 @@ def website(policy, state, google, push):
                 "attestation": "none", "timeout": 120000,
             }
             return page("enroll", session=session, options=options)
-        device = data["devices"].get(device_key(policy, session), {}).get("id")
-        return page("code", session=session, device=device)
+        if not policy.registered_apps(data, session["owner"], identity=session["identity"]):
+            return page("choose", session=session, apps=policy.apps_for(session["owner"]))
+        return code_page(data, session)
 
-    def assertion_options(credential, challenge):
+    def assertion_options(credentials, challenge):
         return dict(challenge=challenge, rpId=rp, userVerification="required", timeout=120000,
-                    allowCredentials=[dict(type="public-key", id=credential["credential_id"])])
+                    allowCredentials=[dict(type="public-key", id=credential["credential_id"]) for credential in credentials])
 
     @web.post("/push/pair")
     def pair():
@@ -215,8 +227,8 @@ def website(policy, state, google, push):
 
         def begin(data, now):
             session = session_for(data, post=True, ready=True)
-            challenge, credential = push.pair(policy, data, now, session, subscription, lang())
-            return session, assertion_options(credential, challenge)
+            challenge, credentials = push.pair(policy, data, now, session, subscription, lang())
+            return session, assertion_options(credentials, challenge)
 
         session, options = state.run(begin)
         return page("pair", session=session, options=options)
@@ -237,12 +249,12 @@ def website(policy, state, google, push):
     def revoke():
         def remove(data, now):
             session = session_for(data, post=True, ready=True)
-            key = device_key(policy, session)
+            key = device_key(session["owner"])
             device = data["devices"].get(key)
             require(device and device["id"] == request.form.get("device"))
             del data["devices"][key]
             for other in data["sessions"].values():
-                if "pair" in other and device_key(policy, other) == key:
+                if "pair" in other and other["owner"] == session["owner"]:
                     del other["pair"]
 
         state.run(remove)
@@ -281,17 +293,19 @@ def website(policy, state, google, push):
         policy.match(app, item["evaluation"], int(time.time()))
         if digest(sid()) in data["sessions"]:
             session = session_for(data, ready=True)
-            require((session["app"], session["owner"]) == (app, owner))
+            require(session["owner"] == owner)
             return show_review(target=target)
         diagnostics.begin("login_start")
         g.stage = "login_start"
-        return start(dict(app=app, owner=owner, target=target, identity=data["pins"][policy.pin_key(app, owner)]["identity"]))
+        pin = policy.pin_for(data, app, owner)
+        require(pin and "identity" in pin)
+        return start(dict(owner=owner, target=target, target_app=app, identity=pin["identity"]))
 
     @web.post("/choose")
     def choose():
         session = state.run(lambda data, now: session_for(data, post=True))
         name = request.form.get("app")
-        require(name in apps_for(session["owner"]))
+        require(name in policy.apps_for(session["owner"]))
         return start(dict(app=name, identity=session["identity"], owner=session["owner"]))
 
     @web.get("/callback")
@@ -317,18 +331,24 @@ def website(policy, state, google, push):
         owner = policy.emails.get(claims["email"])
         identity = [claims["iss"], claims["sub"]]
         require(owner and flow.get("identity", identity) == identity and flow.get("owner", owner) == owner)
+        snap = state.snapshot()
         user_key = "user:" + owner
         user = dict(email=claims["email"], identity=identity)
-        require(state.snapshot()["pins"].get(user_key, user) == user)
-        names = apps_for(owner)
+        require(snap["pins"].get(user_key, user) == user)
+        names = policy.apps_for(owner)
         require(names)
-        name = flow.get("app") or (names[0] if len(names) == 1 else None)
+        ready = policy.registered_apps(snap, owner, identity=identity)
+        name = flow.get("app")
+        if not name and "target" not in flow and not ready and len(names) == 1:
+            name = names[0]
         session = dict(owner=owner, identity=identity, email=claims["email"], csrf=secrets.token_urlsafe(32),
                        diagnostic_id=g.diagnostic_id)
         if "target" in flow:
             require(push)
             session["target"] = flow["target"]
         session_id = secrets.token_urlsafe(32)
+        result = None
+        credential = None
         if name:
             require(name in names)
             body = dict(challenge=flow["challenge"], id_token=token)
@@ -340,25 +360,25 @@ def website(policy, state, google, push):
             result = oidc.sync(policy.apps[name], owner, body)
             g.stage = "response"
             require(isinstance(result.get("issuer"), str) and re.fullmatch(NONCE, result["issuer"]))
-            session.update(app=name, issuer=result["issuer"])
             if "challenge" in result:
                 require("registration" not in flow and isinstance(result["challenge"], str)
                         and re.fullmatch(NONCE, result["challenge"]) and type(result.get("expires")) is int
                         and time.time() < result["expires"] <= time.time() + TTL + 30)
-                session.update(challenge=result["challenge"], until=result["expires"])
+                session.update(app=name, issuer=result["issuer"], challenge=result["challenge"], until=result["expires"])
             else:
                 credential = {k: result.get(k) for k in ("credential_id", "public_key")}
                 require(len(decode(credential["credential_id"])) <= 1023 and decode(credential["public_key"]))
                 if "registration" in flow:
                     require(credential == flow["credential"] and result["issuer"] == flow["issuer"])
-                    session["enrolled"] = True
+                    session["enrolled"] = name
 
         def save(data, now):
             require(now < min(flow["expires"], claims["expires"]))
             require(data["pins"].setdefault(user_key, user) == user)
             if "target" in session:
                 item = api.notified_item(policy, data, session["target"])
-                require((item["app"], item["owner"]) == (name, owner) and "challenge" not in result)
+                require(item["owner"] == owner and item["app"] == flow["target_app"]
+                        and policy.pin_for(data, item["app"], owner, identity=identity))
             if name:
                 key = policy.pin_key(name, owner)
                 pin = data["pins"].setdefault(key, dict(user, issuer=result["issuer"]))
@@ -399,30 +419,33 @@ def website(policy, state, google, push):
     def show_review(*, target=None, resumed=False):
         def lookup(data, now):
             session = session_for(data, post=not target, ready=True)
-            pin = data["pins"][policy.pin_key(session["app"], session["owner"])]
             if resumed:
                 require(session.pop("target", None) == target)
             if target:
                 require(push)
             found = api.review(policy, data, now, session, sid(), request.form.get("code", ""), target=target)
-            display = None
-            if target:
-                require(found)
-                code = data["requests"][session["review"]]["code"]
-                display = code[:4] + "-" + code[4:]
-            return session, pin["credential"], found, display
+            if not found:
+                require(not target)
+                return session, None, None, None, None, app_status(data, session)
+            item = data["requests"][session["review"]]
+            app = item["app"]
+            pin = policy.pin_for(data, app, session["owner"], identity=session["identity"])
+            require(pin)
+            display = item["code"][:4] + "-" + item["code"][4:] if target else None
+            return session, app, pin["credential"], found, display, None
 
-        session, credential, found, display = state.run(lookup)
+        session, app, credential, found, display, empty = state.run(lookup)
         if not found:
-            return page("code", session=session, invalid=True), 404
+            device_id, ready, pending = empty
+            return page("code", session=session, device=device_id, ready=ready, pending=pending, invalid=True), 404
         evaluation, rule, challenge = found
-        options = assertion_options(credential, challenge)
+        options = assertion_options([credential], challenge)
         ctx = evaluation["context"]
         values = ctx["authorization_details"][0]["parameters"]
         fields = [(rule.get("labels", {}).get(k, {}).get(lang(), k), json.dumps(values[k], ensure_ascii=False))
                   for k in rule["fields"]]
-        return page("review", session=session, options=options, title=rule["title"][lang()], evaluation=evaluation,
-                    fields=fields, expires=timestamp(ctx["expires"]), comparison=display)
+        return page("review", session=session, app=app, options=options, title=rule["title"][lang()],
+                    evaluation=evaluation, fields=fields, expires=timestamp(ctx["expires"]), comparison=display)
 
     @web.post("/deny")
     @web.post("/approve")

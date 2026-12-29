@@ -19,7 +19,7 @@ from approval_kit.proof import decode, encode
 from kit import api
 from kit.push import Push
 from tests import test_web
-from tests.fixtures import EMAIL, Identity
+from tests.fixtures import EMAIL, Authenticator, Identity, registry
 from tests.test_sdk import OPTIONS, SCOPE
 from tests.test_web import ORIGIN, hidden, options
 
@@ -276,3 +276,174 @@ class PushFlow(unittest.TestCase):
             pending = client.prepare("worker", SCOPE, **OPTIONS)
         self.assertEqual(self.transport.call_count, 5)
         self.assertEqual(self.web.post("/review", self.page, code=pending["user_code"]).status_code, 200)
+
+    def test_one_owner_pairing_covers_multiple_apps_and_opens_without_extra_logins(self):
+        token_b, config_b = registry()
+        token_c, config_c = registry()
+        config_b["apps"]["warehouse"]["audience"] = "github"
+        config_c["apps"]["warehouse"]["audience"] = "calendar"
+        self.web.config["apps"]["github-guard"] = config_b["apps"]["warehouse"]
+        self.web.config["apps"]["unregistered-app"] = config_c["apps"]["warehouse"]
+        self.web.configure(**self.settings)
+
+        auth_a = self.web.auth
+        auth_b = Authenticator(ORIGIN)
+        client_a = self.web.client
+        client_b = Client(self.web.trusts["github-guard", "owner"], token=token_b, resource_type="warehouse",
+                          resource_id="east", base_url=self.web.base)
+        client_c = Client(self.web.trusts["unregistered-app", "owner"], token=token_c, resource_type="warehouse",
+                          resource_id="east", base_url=self.web.base)
+
+        page = self.web.enroll_app(self.web.callback(self.web.http.get("/login")), "warehouse", auth_a)
+        page = self.web.enroll_app(page, "github-guard", auth_b)
+
+        # Pair once using the second app's passkey; allowCredentials includes both registered passkeys.
+        pair_page = self.web.post("/push/pair", page, subscription=json.dumps(self.subscription))
+        self.assertEqual(pair_page.status_code, 200)
+        pair_opts = options(pair_page)
+        self.assertEqual(set(c["id"] for c in pair_opts["allowCredentials"]), {
+            self.web.trusts["warehouse", "owner"].anchor()["credential_id"],
+            self.web.trusts["github-guard", "owner"].anchor()["credential_id"],
+        })
+        self.assertEqual(self.web.post("/push/confirm", pair_page, credential=json.dumps(
+            auth_b.credential(pair_opts["challenge"]))).status_code, 303)
+        page = self.web.http.get("/")
+        self.assertIn("/push/revoke", page.text)
+        devices = self.web.app.extensions["approval_state"].store.read("installation")["devices"]
+        self.assertEqual(list(devices.keys()), ["owner:owner"])
+
+        # Unregistered app gets no push notification.
+        client_c.prepare("worker", SCOPE, **OPTIONS)
+        self.transport.assert_not_called()
+
+        # Both registered apps deliver to the same paired browser endpoint.
+        req_a = client_a.prepare("worker", SCOPE, **OPTIONS)
+        req_b = client_b.prepare("worker", dict(SCOPE, sku="GH-1"), **OPTIONS)
+        self.assertEqual(self.transport.call_count, 2)
+        link_a = self.payload(0)["link"]
+        link_b = self.payload(1)["link"]
+
+        # Active owner session opens App A then App B directly with 0 Google logins and 0 oidc.sync calls.
+        with patch("kit.oidc.sync", side_effect=AssertionError("unexpected sync")), \
+                patch("kit.oidc.fetch", side_effect=AssertionError("unexpected google login")):
+            rev_a = self.open(link_a)
+            self.assertEqual(rev_a.status_code, 200)
+            self.assertIn("<dd>warehouse</dd>", rev_a.text)
+            self.assertIn(req_a["user_code"], rev_a.text)
+            ch_a = options(rev_a)["challenge"]
+            self.assertEqual(self.web.post("/approve", rev_a, challenge=ch_a, match="yes",
+                                           credential=json.dumps(auth_b.credential(ch_a))).status_code, 403)
+            self.assertEqual(self.web.post("/approve", rev_a, challenge=ch_a, match="yes",
+                                           credential=json.dumps(auth_a.credential(ch_a))).status_code, 200)
+
+            rev_b = self.open(link_b)
+            self.assertEqual(rev_b.status_code, 200)
+            self.assertIn("<dd>github-guard</dd>", rev_b.text)
+            self.assertIn(req_b["user_code"], rev_b.text)
+            ch_b = options(rev_b)["challenge"]
+            self.assertEqual([c["id"] for c in options(rev_b)["allowCredentials"]],
+                             [self.web.trusts["github-guard", "owner"].anchor()["credential_id"]])
+            self.assertEqual(self.web.post("/approve", rev_b, challenge=ch_b, match="yes",
+                                           credential=json.dumps(auth_a.credential(ch_b))).status_code, 403)
+            self.assertEqual(self.web.post("/approve", rev_b, challenge=ch_b, match="yes",
+                                           credential=json.dumps(auth_b.credential(ch_b))).status_code, 200)
+        self.assertEqual(client_a.claim("worker", req_a["request_id"], **OPTIONS)[0], SCOPE)
+        self.assertEqual(client_b.claim("worker", req_b["request_id"], **OPTIONS)[0], dict(SCOPE, sku="GH-1"))
+
+        # Signed-out open of App B uses 1x Google login and 0 oidc.sync calls.
+        self.assertEqual(self.web.post("/logout", page).status_code, 303)
+        req_b2 = client_b.prepare("worker", dict(SCOPE, sku="GH-2"), **OPTIONS)
+        link_b2 = self.payload(2)["link"]
+        with patch("kit.oidc.sync", side_effect=AssertionError("unexpected sync")), \
+                patch("kit.oidc.fetch", side_effect=self.web.exchange) as calls:
+            rev_b2 = self.web.callback(self.open(link_b2))
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual(rev_b2.status_code, 200)
+        self.assertIn("<dd>github-guard</dd>", rev_b2.text)
+        self.assertIn(req_b2["user_code"], rev_b2.text)
+        ch_b2 = options(rev_b2)["challenge"]
+        self.assertEqual(self.web.post("/approve", rev_b2, challenge=ch_b2, match="yes",
+                                       credential=json.dumps(auth_b.credential(ch_b2))).status_code, 200)
+        self.assertEqual(client_b.claim("worker", req_b2["request_id"], **OPTIONS)[0], dict(SCOPE, sku="GH-2"))
+
+    def test_endpoint_unique_across_owners_and_per_app_push_rate_limit(self):
+        token_b, config_b = registry()
+        self.web.config["apps"]["github-guard"] = config_b["apps"]["warehouse"]
+        resources = self.web.config["apps"]["warehouse"]["resources"]
+        for i in range(6):
+            resources.append(dict(resources[0], id=f"warehouse-{i}"))
+        self.web.config["users"]["second"] = {"email": "second@example.org"}
+        resources.append(dict(resources[0], owner="second", id="west"))
+        self.web.configure(**self.settings)
+
+        auth_a = self.web.auth
+        auth_b = Authenticator(ORIGIN)
+        page = self.web.enroll_app(self.web.callback(self.web.http.get("/login")), "warehouse", auth_a)
+        page = self.web.enroll_app(page, "github-guard", auth_b)
+        self.page = page
+        self.pair()
+
+        # Exhaust warehouse's 5-per-5-minute push limit -> github-guard still gets notified.
+        for i in range(6):
+            client = Client(self.web.trusts["warehouse", "owner"], token=self.web.token, resource_type="warehouse",
+                            resource_id=f"warehouse-{i}", base_url=self.web.base)
+            client.prepare("worker", SCOPE, **OPTIONS)
+        self.assertEqual(self.transport.call_count, 5)
+        client_b = Client(self.web.trusts["github-guard", "owner"], token=token_b, resource_type="warehouse",
+                          resource_id="east", base_url=self.web.base)
+        client_b.prepare("worker", SCOPE, **OPTIONS)
+        self.assertEqual(self.transport.call_count, 6)
+
+        # A different owner cannot pair the same browser endpoint.
+        self.web.identity.update(email="second@example.org", sub="second-user")
+        self.web.auth = Authenticator(ORIGIN)
+        second_page = self.web.login()
+        pair_page = self.web.post("/push/pair", second_page, subscription=json.dumps(self.subscription))
+        self.assertEqual(pair_page.status_code, 200)
+        ch = options(pair_page)["challenge"]
+        self.assertEqual(self.web.post("/push/confirm", pair_page, credential=json.dumps(
+            self.web.auth.credential(ch))).status_code, 403)
+
+    def test_legacy_per_app_devices_ignored_and_cleaned_up(self):
+        self.configure()
+        state = self.web.app.extensions["approval_state"]
+
+        def inject_legacy(data):
+            data.setdefault("devices", {})["a" * 64] = dict(
+                id="legacy-id", subscription=self.subscription, lang="en",
+                binding="b" * 64, vapid="v", expires=int(time.time()) + 3600)
+            return data
+
+        state.store.update("installation", inject_legacy, state._empty())
+        self.assertIn('id="subscribe"', self.web.http.get("/").text)
+        self.prepare()
+        self.transport.assert_not_called()
+        state.cleanup()
+        self.assertEqual(state.store.read("installation")["devices"], {})
+
+    def test_device_invalidated_when_confirming_pin_removed(self):
+        token_b, config_b = registry()
+        self.web.config["apps"]["github-guard"] = config_b["apps"]["warehouse"]
+        self.web.configure(**self.settings)
+        auth_a = self.web.auth
+        auth_b = Authenticator(ORIGIN)
+        client_b = Client(self.web.trusts["github-guard", "owner"], token=token_b, resource_type="warehouse",
+                          resource_id="east", base_url=self.web.base)
+        page = self.web.enroll_app(self.web.callback(self.web.http.get("/login")), "warehouse", auth_a)
+        page = self.web.enroll_app(page, "github-guard", auth_b)
+        self.page = page
+        self.pair()
+
+        # Remove warehouse pin (which confirmed the pairing); notifications stop and owner can re-pair with github-guard.
+        state = self.web.app.extensions["approval_state"]
+        state.run(lambda data, now: data["pins"].pop(data["devices"]["owner:owner"]["pin"]))
+        client_b.prepare("worker", SCOPE, **OPTIONS)
+        self.transport.assert_not_called()
+        refreshed = self.web.http.get("/")
+        self.assertIn('id="subscribe"', refreshed.text)
+        pair_page = self.web.post("/push/pair", refreshed, subscription=json.dumps(self.subscription))
+        self.assertEqual(pair_page.status_code, 200)
+        ch = options(pair_page)["challenge"]
+        self.assertEqual(self.web.post("/push/confirm", pair_page, credential=json.dumps(
+            auth_b.credential(ch))).status_code, 303)
+        self.assertIn("/push/revoke", self.web.http.get("/").text)

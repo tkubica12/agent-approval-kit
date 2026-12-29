@@ -1,4 +1,4 @@
-"""Optional Web Push transport and one user-verified device per owner and app."""
+"""Optional Web Push transport and one user-verified device per owner."""
 
 import json
 import logging
@@ -38,17 +38,34 @@ def configured():
         return None
 
 
-def device_key(policy, session):
-    return policy.pin_key(session["app"], session["owner"])
+def device_key(owner):
+    return "owner:" + owner
 
 
-def device_for(policy, data, name, owner):
-    key = policy.pin_key(name, owner)
-    pin = data["pins"].get(key)
-    device = data["devices"].get(key)
-    if (device and pin and "credential" in pin and pin["email"] == policy.users[owner]["email"].lower()
-            and device["binding"] == digest(pin)):
-        return device
+def owner_pins(policy, data, owner, *, identity=None):
+    pins = []
+    for name in policy.apps_for(owner):
+        pin = policy.pin_for(data, name, owner, identity=identity)
+        if pin:
+            pins.append((policy.pin_key(name, owner), pin))
+    return pins
+
+
+def device_for(policy, data, owner):
+    if owner not in policy.users:
+        return None
+    device = data["devices"].get(device_key(owner))
+    if not isinstance(device, dict):
+        return None
+    pin_key = device.get("pin")
+    if not isinstance(pin_key, str):
+        return None
+    for name in policy.apps_for(owner):
+        if policy.pin_key(name, owner) == pin_key:
+            pin = policy.pin_for(data, name, owner)
+            if pin and device.get("binding") == digest(pin):
+                return device
+            return None
     return None
 
 
@@ -75,43 +92,58 @@ class Push:
         return dict(endpoint=endpoint, keys=dict(p256dh=keys["p256dh"], auth=keys["auth"]))
 
     def pair(self, policy, data, now, session, subscription, lang):
-        key = device_key(policy, session)
+        owner = session["owner"]
+        key = device_key(owner)
         charge(data, "pair:" + key, now, 5)
-        require(key not in data["devices"])
+        require(not device_for(policy, data, owner))
+        pins = owner_pins(policy, data, owner, identity=session.get("identity"))
+        require(pins)
         clean = self.validate(subscription)
         nonce = secrets.token_urlsafe(32)
-        binding = ["approval-kit/pair/v1", key, digest(data["pins"][key]), digest(clean), self.public_key, now + 120]
-        session["pair"] = dict(subscription=clean, nonce=nonce, binding=binding, lang=lang, expires=now + 120)
-        return encode(challenge_for(policy.origin, binding, nonce)), data["pins"][key]["credential"]
+        digests = {pin_key: digest(pin) for pin_key, pin in pins}
+        binding = ["approval-kit/pair/v2", owner, digests, digest(clean), self.public_key, now + 120]
+        session["pair"] = dict(subscription=clean, nonce=nonce, binding=binding, pins=digests, lang=lang, expires=now + 120)
+        return encode(challenge_for(policy.origin, binding, nonce)), [pin["credential"] for _, pin in pins]
 
     def confirm(self, policy, data, now, session, assertion):
-        key = device_key(policy, session)
+        owner = session["owner"]
+        key = device_key(owner)
         pair = session.pop("pair", None)
-        require(pair and now < pair["expires"] and key not in data["devices"])
-        pin = data["pins"][key]
+        require(pair and now < pair["expires"] and not device_for(policy, data, owner))
+        require(isinstance(assertion, dict) and isinstance(assertion.get("id"), str))
+        pins = dict(owner_pins(policy, data, owner, identity=session.get("identity")))
+        require(pins and pair.get("pins"))
+        live_digests = {pin_key: digest(pins[pin_key]) for pin_key in pair["pins"] if pin_key in pins}
+        require(live_digests == pair["pins"])
+        match = next(((pin_key, pin) for pin_key, pin in pins.items()
+                      if pin_key in live_digests and pin["credential"]["credential_id"] == assertion["id"]), None)
+        require(match)
+        pin_key, pin = match
         clean = self.validate(pair["subscription"])
-        binding = ["approval-kit/pair/v1", key, digest(pin), digest(clean), self.public_key, pair["expires"]]
+        binding = ["approval-kit/pair/v2", owner, live_digests, digest(clean), self.public_key, pair["expires"]]
         require(binding == pair["binding"])
         verify_proof(policy.origin, binding, dict(nonce=pair["nonce"], assertion=assertion), pin["credential"])
-        require(all(device["subscription"]["endpoint"] != clean["endpoint"] for device in data["devices"].values()))
+        require(all(device["subscription"]["endpoint"] != clean["endpoint"]
+                    for other_key, device in data["devices"].items() if other_key != key))
         data["devices"][key] = dict(id=secrets.token_urlsafe(24), subscription=clean, lang=pair["lang"],
-                                    binding=digest(pin), vapid=self.public_key, expires=now + 90 * 86400)
+                                    pin=pin_key, binding=digest(pin), vapid=self.public_key, expires=now + 90 * 86400)
 
     def reserve(self, policy, data, now, item):
         """Only called while committing a new task. No network I/O in a CAS retry."""
-        device = device_for(policy, data, item["app"], item["owner"])
+        if not policy.pin_for(data, item["app"], item["owner"]):
+            return None
+        device = device_for(policy, data, item["owner"])
         if not device or device["vapid"] != self.public_key:
             return None
         if not any(device["subscription"]["endpoint"].startswith(origin + "/") for origin in self.origins):
             return None
-        key = policy.pin_key(item["app"], item["owner"])
-        rate = "notify:" + key
+        rate = "notify:" + policy.pin_key(item["app"], item["owner"])
         if sum(now - t < 300 for t in data["rates"].get(rate, [])) >= 5:
             return None
         charge(data, rate, now, 5, 300)
         link = secrets.token_urlsafe(24)
         item.update(notification=digest(link), device=device["id"])
-        return key, device, link, item["expires"]
+        return device_key(item["owner"]), device, link, item["expires"]
 
     def deliver(self, state, delivery):
         key, device, link, expires = delivery

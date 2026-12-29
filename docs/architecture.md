@@ -19,7 +19,7 @@ One installation is a trusted group, not a multi-tenant isolation boundary.
 The Kit must serve honest review pages. WebAuthn verifies the origin, challenge
 and user verification, not what the screen actually showed.
 
-## 1. Enroll without a live request
+## 1. Sign in and enroll without a live request
 
 ```mermaid
 sequenceDiagram
@@ -30,25 +30,33 @@ sequenceDiagram
     Owner->>Kit: Open the bookmarked site
     Kit->>Google: Sign in with state, nonce and PKCE
     Google-->>Kit: Authorization code
-    opt Owner has multiple applications
-        Owner->>Kit: Choose an application
-        Kit->>Google: Sign in for the selected application
-        Google-->>Kit: Authorization code for the same account
+    alt At least one application already pinned in Kit
+        Kit-->>Owner: Unified owner session on the code page
+    else First-time setup or adding another application
+        opt Multiple applications or adding from the code page
+            Owner->>Kit: Select an application to set up
+            Kit->>Google: Sign in for the selected application
+            Google-->>Kit: Authorization code for the same account
+        end
+        Kit->>Service: Verified ID token and login challenge
+        Service-->>Kit: Registration challenge or existing pin
+        opt No existing passkey
+            Kit->>Owner: Create a passkey with user verification
+            Owner-->>Kit: WebAuthn registration
+            Kit->>Google: Confirm identity with a key-bound nonce
+            Google-->>Kit: Authorization code for registration
+            Kit->>Service: ID token, challenge and registration
+            Service-->>Kit: Independently verified public credential
+        end
+        Kit-->>Owner: Enter a code, add more apps or pair notifications
     end
-    Kit->>Service: Verified ID token and login challenge
-    Service-->>Kit: Registration challenge or existing pin
-    opt No existing passkey
-        Kit->>Owner: Create a passkey with user verification
-        Owner-->>Kit: WebAuthn registration
-        Kit->>Google: Confirm identity with a key-bound nonce
-        Google-->>Kit: Authorization code for registration
-        Kit->>Service: ID token, challenge and registration
-        Service-->>Kit: Independently verified public credential
-    end
-    Kit-->>Owner: Enter a code or pair notifications
 ```
 
-The Kit exchanges each authorization code server-side. For every ID token
+The Kit exchanges each authorization code server-side. Once an owner has at
+least one pinned application in the Kit, regular sign-in needs only one Google
+round trip and opens the code page directly without calling any consumer
+service. Setting up a new application (or synchronizing a pin after Kit
+storage recovery) uses the dedicated enrollment channel: for every ID token
 sent to the service, both systems check Google's signature, issuer, audience,
 verified email, subject, time and nonce. The registration nonce binds the key
 to a service-generated challenge, the installation, origin, application,
@@ -57,9 +65,10 @@ credential and never takes a replacement key from a task. The Kit checks the
 returned public credential against its own result.
 
 The service may have saved a key even if the reply or the Kit's final write
-failed. A **new sign-in**, not a reload of the callback, synchronizes that
-existing pin. If there is no pin, the site offers registration again and
-waits for a user action. Signing in never authorizes a business operation.
+failed. A **new sign-in** (or selecting that application from the code page),
+not a reload of the callback, synchronizes that existing pin. If there is no
+pin, the site offers registration again and waits for a user action. Signing in
+never authorizes a business operation.
 
 ## 2. Review one operation
 
@@ -73,19 +82,19 @@ sequenceDiagram
     Service->>Kit: Evaluate the frozen operation
     Kit-->>Service: Deny with a requestable hint
     Service->>Kit: Submit the bound access request
-    opt Eligible paired browser
+    opt Eligible paired browser for owner
         Kit-->>Owner: Attempt generic Web Push alert
     end
     Kit-->>Service: Task and code
     Service-->>Agent: Show code and expiry
     alt Open from notification
-        Owner->>Kit: Open one request
-        Kit-->>Owner: Show code for comparison
+        Owner->>Kit: Open one request (directly if signed in, or after one Google sign-in)
+        Kit-->>Owner: Show target app and code for comparison
     else Manual
-        Owner->>Kit: Enter the code at the trusted origin
+        Owner->>Kit: Enter the code at the trusted origin (matched across ready apps)
     end
-    Kit-->>Owner: Exact fields, service, caller fingerprint and expiry
-    Owner->>Kit: Deny or sign one approval
+    Kit-->>Owner: Target application, exact fields, service, caller fingerprint and expiry
+    Owner->>Kit: Deny or sign one approval with that application's passkey
     Service->>Kit: Poll task status
     opt Approved task
         Service->>Kit: Re-evaluate with approval reference
@@ -98,20 +107,31 @@ sequenceDiagram
 ```
 
 A plain denial creates no task. Submission must echo the denied evaluation.
-Only the first committed submission can trigger a delivery attempt. The
-notification carries no code, owner, application, parameters or authority.
-Its random locator travels in the encrypted payload, then in a same-origin
-fragment removed before the browser posts it. It is not a login credential.
-The server checks the currently paired device record, owner, application,
-policy and pending task again, including after a sign-in redirect. An opened
-locator cannot select a second request. The manual route remains available.
+Only the first committed submission can trigger a delivery attempt, and only
+when the target application has a registered pin and the owner has a valid
+paired browser. One paired browser per owner serves all of that owner's ready
+applications, while notification rate limits stay isolated per application and
+owner. The notification carries no code, owner, application, parameters or
+authority. Its random locator travels in the encrypted payload, then in a
+same-origin fragment removed before the browser posts it. It is not a login
+credential. The server checks the currently paired device record, owner,
+application pin, policy and pending task again, including after a sign-in
+redirect. With an active owner session, opening a notification goes straight
+to the review without another Google sign-in; when signed out, one Google
+sign-in resumes the review directly without calling the consumer enrollment
+endpoint. An opened locator cannot select a second request.
 
-Every review creates a fresh challenge over the immutable operation and
-request identity. A newer review invalidates an older challenge. The comparison
-checkbox is an explicit acknowledgement, not cryptographic proof that a human
-read the code. Both paths require a fresh user-verified assertion for approval.
-The service uses its own stored key and snapshot. It consumes its record
-atomically **before** the side effect and fails closed on ambiguity.
+Manual code entry searches across all ready applications belonging to the
+signed-in owner under the owner's lookup rate limit, ignoring unregistered
+applications and other owners' requests. Every review creates a fresh challenge
+over the immutable operation and request identity, displays the target
+application and exact fields, and constrains WebAuthn strictly to that
+application's pinned passkey. A newer review invalidates an older challenge.
+The comparison checkbox is an explicit acknowledgement, not cryptographic proof
+that a human read the code. Both paths require a fresh user-verified assertion
+verified exclusively against the target application's pinned passkey. The
+service uses its own stored key and snapshot. It consumes its record atomically
+**before** the side effect and fails closed on ambiguity.
 
 ## Standards and boundaries
 

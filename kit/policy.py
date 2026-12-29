@@ -189,3 +189,19 @@ class Policy:
 
     def pin_key(self, name, owner):
         return digest(self.binding(name, owner))
+
+    def apps_for(self, owner):
+        return sorted({key[0] for key, resource in self.rules.items() if resource["owner"] == owner})
+
+    def pin_for(self, data, name, owner, *, identity=None):
+        if owner not in self.users or name not in self.apps_for(owner):
+            return None
+        pin = data["pins"].get(self.pin_key(name, owner))
+        if not (pin and pin.get("credential") and pin.get("email") == self.users[owner]["email"].lower()):
+            return None
+        if identity is not None and pin.get("identity") != identity:
+            return None
+        return pin
+
+    def registered_apps(self, data, owner, *, identity=None):
+        return [name for name in self.apps_for(owner) if self.pin_for(data, name, owner, identity=identity)]

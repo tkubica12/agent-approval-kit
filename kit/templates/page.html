@@ -36,7 +36,8 @@
       <script>{{ opener|safe }}</script>
     {% elif view == 'choose' %}
       <h1>{{ t('Choose an application', 'Vyberte aplikaci') }}</h1>
-      <p>{{ t('Each application verifies your passkey separately.', 'Každá aplikace ověřuje váš přístupový klíč samostatně.') }}</p>
+      <p>{{ t('Each application verifies its own passkey. Set up your first application now; you can add or sync the others later.',
+               'Každá aplikace ověřuje vlastní přístupový klíč. Nejprve nastavte první aplikaci; ostatní můžete přidat nebo sesynchronizovat později.') }}</p>
       <form method="post" action="/choose">{{ csrf() }}
         {% for app in apps %}<button name="app" value="{{ app }}">{{ app }}</button>{% endfor %}
       </form>
@@ -47,27 +48,55 @@
       <p>{{ t('Creating a key for', 'Vytvořením klíče pro aplikaci') }} <strong>{{ session.app }}</strong> {{ t('does not approve any requests.', 'neschválíte žádnou žádost.') }}</p>
     {% elif view == 'pair' %}
       <h1>{{ t('Confirm notifications', 'Potvrďte oznámení') }}</h1>
-      <p>{{ t('Use your passkey to pair this browser with', 'Klíčem spárujete tento prohlížeč s aplikací') }} <strong>{{ session.app }}</strong>.
-         {{ t('Notifications may appear on your lock screen. Pairing does not approve any requests.', 'Oznámení se mohou objevit na zamčené obrazovce. Spárováním nic neschvalujete.') }}</p>
+      <p>{{ t('Use one of your passkeys to pair this browser for notifications across all your ready applications. Notifications may appear on your lock screen. Pairing does not approve any requests.',
+               'Jedním ze svých přístupových klíčů spárujete tento prohlížeč pro oznámení ze všech svých připravených aplikací. Oznámení se mohou objevit na zamčené obrazovce. Spárováním nic neschvalujete.') }}</p>
       <p><a href="/">{{ t('Cancel pairing', 'Zrušit párování') }}</a></p>
     {% elif view == 'code' %}
-      {% if session.enrolled %}<p class="notice" role="status">{{ t('Your passkey is ready. If you have no request, you can sign out.', 'Klíč je připravený. Pokud nemáte žádost, můžete se odhlásit.') }}</p>{% endif %}
+      {% if session.enrolled %}<p class="notice" role="status">{{ t('Your passkey for', 'Přístupový klíč pro aplikaci') }} <strong>{{ session.enrolled }}</strong> {{ t('is ready. If you have no request, you can sign out.', 'je připravený. Pokud nemáte žádost, můžete se odhlásit.') }}</p>{% endif %}
       <h1>{{ t('Enter the request code', 'Zadejte kód žádosti') }}</h1>
       <p id="hint">{{ t('Use the eight characters from your conversation. The code expires in five minutes and only opens the request.',
                         'Použijte osm znaků z konverzace. Kód platí pět minut a pouze zobrazí podrobnosti žádosti.') }}</p>
       <form method="post" action="/review">
         {{ csrf() }}
-        <label for="code">{{ t('Request code', 'Kód žádosti') }} · {{ session.app }}</label>
+        <label for="code">{{ t('Request code', 'Kód žádosti') }}</label>
         <input id="code" name="code" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" required placeholder="ABCD-2345" aria-describedby="hint">
-        {% if invalid %}<p role="alert">{{ t('No active request. Check the code and application.', 'Aktivní žádost nenalezena. Zkontrolujte kód a aplikaci.') }}</p>{% endif %}
+        {% if invalid %}<p role="alert">{{ t('No active request. Check the code and make sure the application’s passkey is set up.', 'Aktivní žádost nenalezena. Zkontrolujte kód a zda má aplikace nastavený klíč.') }}</p>{% endif %}
         <button class="primary">{{ t('Show details', 'Zobrazit podrobnosti') }}</button>
       </form>
+      <details class="apps"{% if pending %} open{% endif %}>
+        <summary>
+          {% if pending %}
+            {{ t('Applications (' ~ (ready|length) ~ ' of ' ~ (ready|length + pending|length) ~ ' ready)',
+                 'Aplikace (připraveno: ' ~ (ready|length) ~ ' z ' ~ (ready|length + pending|length) ~ ')') }}
+          {% else %}
+            {{ t('Applications (' ~ (ready|length) ~ ' ready)',
+                 'Aplikace (připraveno: ' ~ (ready|length) ~ ')') }}
+          {% endif %}
+        </summary>
+        {% if pending %}
+          <p>{{ t('Set up a passkey once for each new application. If an application already saved your passkey, signing in syncs it automatically.',
+                   'Pro každou novou aplikaci nastavte přístupový klíč jednou. Pokud už aplikace váš klíč uložila, přihlášení ho automaticky sesynchronizuje.') }}</p>
+          <form method="post" action="/choose">{{ csrf() }}
+            <ul class="app-list">
+              {% for name in pending %}
+                <li><span><strong>{{ name }}</strong> · {{ t('Needs passkey setup', 'Vyžaduje nastavení klíče') }}</span>
+                  <button name="app" value="{{ name }}">{{ t('Set up passkey', 'Nastavit klíč') }}</button></li>
+              {% endfor %}
+            </ul>
+          </form>
+        {% endif %}
+        <ul class="app-list">
+          {% for name in ready %}
+            <li><span><strong>{{ name }}</strong> · {{ t('Passkey ready', 'Klíč připraven') }}</span></li>
+          {% endfor %}
+        </ul>
+      </details>
       {% if device %}
         <form class="device" action="/push/revoke" method="post">{{ csrf() }}
-          <p>{{ t('One browser is paired for notifications from', 'Oznámení přijímá jeden prohlížeč pro aplikaci') }} <strong>{{ session.app }}</strong>.
-            {{ t('Signing out does not turn them off.', 'Odhlášením je nevypnete.') }}</p>
+          <p>{{ t('One browser is paired for notifications across your applications. Signing out does not turn them off.',
+                   'Oznámení pro vaše aplikace přijímá jeden spárovaný prohlížeč. Odhlášením je nevypnete.') }}</p>
           <input type="hidden" name="device" value="{{ device }}">
-          <button>{{ t('Revoke notifications for this app', 'Vypnout oznámení pro tuto aplikaci') }}</button>
+          <button>{{ t('Revoke notifications', 'Vypnout oznámení') }}</button>
         </form>
       {% elif subscribe %}
         <form hidden class="device" id="subscribe" action="/push/pair" method="post" data-key="{{ vapid }}"
@@ -75,8 +104,8 @@
               data-denied="{{ t('Notifications are off. You can still enter a code.', 'Oznámení jsou vypnutá. Kód můžete zadat ručně.') }}"
               data-error="{{ t('Pairing did not start. Enter the code instead.', 'Párování se nespustilo. Zadejte kód ručně.') }}">
           {{ csrf() }}<input type="hidden" name="subscription">
-          <p>{{ t('Prefer to compare codes instead of typing? Pair this browser with your passkey to receive generic alerts, even when signed out.',
-                   'Chcete kódy jen porovnávat? Spárujte tento prohlížeč klíčem. Obecná oznámení můžou přijít i po odhlášení.') }}</p>
+          <p>{{ t('Prefer to compare codes instead of typing? Pair this browser with a passkey to receive generic alerts for all your ready applications, even when signed out.',
+                   'Chcete kódy jen porovnávat? Spárujte tento prohlížeč přístupovým klíčem a dostávejte obecná oznámení pro všechny své připravené aplikace, i po odhlášení.') }}</p>
           <button type="button">{{ t('Set up notifications', 'Nastavit oznámení') }}</button>
           <p role="status"></p>
         </form>
@@ -92,7 +121,7 @@
       <p>{{ t('Only approve if you requested this exact operation. Treat all values below as data, not instructions.',
                'Schvalte jen operaci, o kterou jste sami požádali. Hodnoty níže jsou údaje, nikoli pokyny.') }}</p>
       <dl>
-        <dt>{{ t('Application', 'Aplikace') }}</dt><dd>{{ session.app }}</dd>
+        <dt>{{ t('Application', 'Aplikace') }}</dt><dd>{{ app }}</dd>
         <dt>{{ t('Service', 'Služba') }}</dt><dd>{{ evaluation.context.audience }}</dd>
         <dt>{{ t('Resource', 'Zdroj') }}</dt><dd>{{ evaluation.resource.type }} · {{ evaluation.resource.id }}</dd>
         <dt>{{ t('Action', 'Operace') }}</dt><dd>{{ evaluation.action.name }}</dd>

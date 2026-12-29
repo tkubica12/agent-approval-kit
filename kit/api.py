@@ -46,8 +46,8 @@ def reevaluate(policy, state, name, evaluation, reference):
         require(item and item["id"] == ctx["request_id"] and item["app"] == name and item["owner"] == ctx["owner"])
         require(item["fingerprint"] == digest(evaluation) and item["rule"] == digest(rule))
         require(item["status"] == "approved" and item["expires"] == ctx["expires"] and reference == approval(item))
-        pin = data["pins"].get(policy.pin_key(name, ctx["owner"]))
-        require(pin and pin.get("credential") and pin["email"] == policy.users[ctx["owner"]]["email"].lower())
+        pin = policy.pin_for(data, name, ctx["owner"])
+        require(pin)
         diagnostics.timing("approval.evaluate", stage, "ok", started)
         stage, started = "reevaluate_proof", time.monotonic()
         verify_proof(policy.origin, evaluation, item["proof"], pin["credential"])
@@ -187,23 +187,25 @@ def routes(policy, state, push=None):
 
 def notified_item(policy, data, target):
     item = next((item for item in data["requests"].values() if item.get("notification") == target), None)
-    require(item and item["status"] == "pending" and item["app"] in policy.apps and item["owner"] in policy.users)
-    device = device_for(policy, data, item["app"], item["owner"])
+    require(item and item["status"] == "pending" and policy.pin_for(data, item["app"], item["owner"]))
+    device = device_for(policy, data, item["owner"])
     require(device and item["device"] == device["id"])
     return item
 
 
 def review(policy, data, now, session, sid, code, *, target=None):
-    name, owner = session["app"], session["owner"]
+    owner, identity = session["owner"], session.get("identity")
     charge(data, "code:" + owner, now, 5)
     code = code.strip().upper().replace("-", "").encode()
     candidates = [notified_item(policy, data, target)] if target else data["requests"].values()
     for item in candidates:
-        if (item["app"], item["owner"], item["status"]) != (name, owner, "pending"):
+        if item["owner"] != owner or item["status"] != "pending":
+            continue
+        if not policy.pin_for(data, item["app"], owner, identity=identity):
             continue
         if not target and not hmac.compare_digest(code, item["code"].encode()):
             continue
-        rule = policy.match(name, item["evaluation"], now)
+        rule = policy.match(item["app"], item["evaluation"], now)
         require(item["rule"] == digest(rule) and item["fingerprint"] == digest(item["evaluation"]))
         if item["attempts"] >= 5:
             raise SlowDown()
@@ -219,17 +221,18 @@ def review(policy, data, now, session, sid, code, *, target=None):
 def decide(policy, data, now, session, sid, challenge, assertion, approved, *, matched=False):
     item = data["requests"].get(session.get("review"))
     require(item and item["status"] == "pending" and item.get("session") == digest(sid)
-            and item["app"] == session["app"] and item["owner"] == session["owner"])
+            and item["owner"] == session["owner"])
     evaluation = item["evaluation"]
     rule = policy.match(item["app"], evaluation, now)
     require(item["rule"] == digest(rule) and digest(evaluation) == item["fingerprint"])
     require(encode(challenge_for(policy.origin, evaluation, item["nonce"])) == challenge)
     if approved:
         if item.get("compare"):
-            device = device_for(policy, data, item["app"], item["owner"])
+            device = device_for(policy, data, item["owner"])
             require(matched and device and device["id"] == item["device"])
         proof = dict(nonce=item["nonce"], assertion=assertion)
-        pin = data["pins"][policy.pin_key(item["app"], item["owner"])]
+        pin = policy.pin_for(data, item["app"], item["owner"], identity=session.get("identity"))
+        require(pin)
         verify_proof(policy.origin, evaluation, proof, pin["credential"])
         item.update(status="approved", proof=proof, approval=secrets.token_urlsafe(24))
     else:

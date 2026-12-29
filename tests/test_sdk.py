@@ -41,7 +41,7 @@ class Standalone(unittest.TestCase):
         self.restart()
         self.enterContext(patch("approval_kit.proof.fetch", return_value=self.google.keys))
         self.enterContext(patch("approval_kit.client.fetch", side_effect=self.call))
-        self.session = {"app": "warehouse", "owner": "owner"}
+        self.session = {"owner": "owner"}
 
     def restart(self):
         self.policy = Policy(ORIGIN, self.config, azure=False)
@@ -303,6 +303,9 @@ class Standalone(unittest.TestCase):
 
     def test_binding_and_cross_application(self):
         request = self.prepare()
+        self.assertIsNone(self.state.run(lambda data, now: review(
+            self.policy, data, now, self.session, "sid", request["user_code"])))
+        self.enroll()
         key = request["request_id"]
         evaluation = self.trust.store.read(self.client.key)["evaluation"]
         hint = self.client._call("/access/v1/evaluation", evaluation)["context"]
@@ -321,3 +324,35 @@ class Standalone(unittest.TestCase):
         self.restart()
         with self.assertRaises(Unavailable):
             self.approve(request)
+
+    def test_cross_app_review_enforces_target_app_passkey(self):
+        other_token, config = registry()
+        self.config["apps"]["other"] = config["apps"]["warehouse"]
+        self.restart()
+        self.enroll()
+        other_auth = Authenticator()
+        other_trust = Trust(SQLiteStore(self.private), origin=ORIGIN, audience="inventory", app_id="other",
+                            owner="owner", client_id=CLIENT, email=EMAIL)
+        other_client = Client(other_trust, token=other_token, resource_type="warehouse", resource_id="east")
+        pending = other_trust.sync(c := secrets.token_urlsafe(32), self.google.token(login_nonce(ORIGIN, c)))
+        reg = other_auth.credential(pending["challenge"], register=True)
+        other_cred = registered(reg, pending["challenge"], ORIGIN)
+        nonce = enrollment_nonce(other_trust.binding, pending["issuer"], other_cred, pending["challenge"])
+        other_trust.sync(pending["challenge"], self.google.token(nonce), reg)
+        self.state.run(lambda data, now: data["pins"].update({
+            self.policy.pin_key("other", "owner"): {"email": EMAIL, "credential": other_cred}}))
+        request = other_client.prepare("worker", SCOPE, **OPTIONS)
+        evaluation, _, challenge = self.state.run(lambda data, now: review(
+            self.policy, data, now, self.session, "sid", request["user_code"]))
+        self.assertEqual(evaluation["context"]["app_id"], "other")
+        with self.assertRaises(Unavailable):
+            self.state.run(lambda data, now: decide(
+                self.policy, data, now, self.session, "sid", challenge, self.auth.credential(challenge), True))
+        spoofed = Authenticator()
+        spoofed.id = other_auth.id
+        with self.assertRaises(Unavailable):
+            self.state.run(lambda data, now: decide(
+                self.policy, data, now, self.session, "sid", challenge, spoofed.credential(challenge), True))
+        self.state.run(lambda data, now: decide(
+            self.policy, data, now, self.session, "sid", challenge, other_auth.credential(challenge), True))
+        self.assertEqual(other_client.claim("worker", request["request_id"], **OPTIONS)[0], SCOPE)

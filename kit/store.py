@@ -102,8 +102,11 @@ class State:
     @staticmethod
     def _live(data, now):
         data.setdefault("devices", {})
-        for bucket in ("sessions", "flows", "requests", "devices"):
+        for bucket in ("sessions", "flows", "requests"):
             data[bucket] = {k: v for k, v in data[bucket].items() if v["expires"] > now}
+        data["devices"] = {k: v for k, v in data["devices"].items()
+                           if k.startswith("owner:") and isinstance(v, dict)
+                           and isinstance(v.get("pin"), str) and v.get("expires", 0) > now}
         for session in data["sessions"].values():
             if "pair" in session and session["pair"]["expires"] <= now:
                 del session["pair"]

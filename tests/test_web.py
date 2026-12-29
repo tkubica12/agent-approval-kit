@@ -411,6 +411,118 @@ class Web(unittest.TestCase):
         self.assertIn("Checking the return from Google", self.http.get(self.callback_path).text)
         self.assertIsNone(self.trusts["warehouse", "owner"].anchor())
 
+    def enroll_app(self, page, name, auth=None):
+        auth = auth or self.auth
+        page = self.callback(self.post("/choose", page, app=name))
+        self.assertIn("Create your passkey", page.text)
+        self.check_csp(page)
+        registration = auth.credential(options(page)["challenge"], register=True)
+        code = self.callback(self.post("/register", page, credential=json.dumps(registration)))
+        self.assertIn("Enter the request code", code.text)
+        self.assertNotIn("parseCreationOptionsFromJSON", code.text)
+        return code
+
+    def test_unified_owner_session_direct_codes_and_passkey_isolation(self):
+        token_b, config_b = registry()
+        config_b["apps"]["warehouse"]["audience"] = "github"
+        self.config["apps"]["github-guard"] = config_b["apps"]["warehouse"]
+        self.configure()
+        auth_a = self.auth
+        auth_b = Authenticator(ORIGIN)
+        client_a = self.client
+        client_b = Client(self.trusts["github-guard", "owner"], token=token_b, resource_type="warehouse",
+                          resource_id="east", base_url=self.base)
+
+        # 0 registered apps + 2 configured apps -> choose screen for first registration.
+        choose = self.callback(self.http.get("/login"))
+        self.assertIn("Choose an application", choose.text)
+        code = self.enroll_app(choose, "warehouse", auth_a)
+        self.assertIn("github-guard", code.text)
+        self.assertIn('<details class="apps" open>', code.text)
+        self.assertIn("Vyžaduje nastavení klíče", self.http.get("/?lang=cs").text)
+        self.http.get("/?lang=en")
+
+        # Manual code for unregistered app is rejected.
+        req_b = client_b.prepare("worker", dict(SCOPE, sku="GH-7"), **OPTIONS)
+        self.assertEqual(self.post("/review", code, code=req_b["user_code"]).status_code, 404)
+
+        # One-click enrollment of second app from the code screen while already signed in.
+        code = self.enroll_app(code, "github-guard", auth_b)
+        self.assertIn("Your passkey for <strong>github-guard</strong> is ready", code.text)
+        self.assertIn('<details class="apps">', code.text)
+        self.assertNotIn('<details class="apps" open>', code.text)
+
+        # Sign out -> 1x Google login goes straight to code screen without calling oidc.sync.
+        self.assertEqual(self.post("/logout", code).status_code, 303)
+        with patch("kit.oidc.sync", side_effect=AssertionError("unexpected sync on normal login")), \
+                patch("kit.oidc.fetch", side_effect=self.exchange) as calls:
+            code = self.callback(self.http.get("/login"))
+        self.assertEqual(calls.call_count, 1)
+        self.assertIn("Enter the request code", code.text)
+        self.assertNotIn("Choose an application", code.text)
+
+        # Enter code for App A and App B directly in the same owner session, with strict passkey isolation.
+        req_a = client_a.prepare("worker", SCOPE, **OPTIONS)
+
+        review_a = self.post("/review", code, code=req_a["user_code"])
+        self.assertEqual(review_a.status_code, 200)
+        self.assertIn("<dd>warehouse</dd>", review_a.text)
+        opts_a = options(review_a)
+        self.assertEqual([c["id"] for c in opts_a["allowCredentials"]], [self.trusts["warehouse", "owner"].anchor()["credential_id"]])
+        self.assertEqual(self.post("/approve", review_a, challenge=opts_a["challenge"],
+                                   credential=json.dumps(auth_b.credential(opts_a["challenge"]))).status_code, 403)
+        spoofed = Authenticator(ORIGIN)
+        spoofed.id = auth_a.id
+        self.assertEqual(self.post("/approve", review_a, challenge=opts_a["challenge"],
+                                   credential=json.dumps(spoofed.credential(opts_a["challenge"]))).status_code, 403)
+        self.assertEqual(self.post("/approve", review_a, challenge=opts_a["challenge"],
+                                   credential=json.dumps(auth_a.credential(opts_a["challenge"]))).status_code, 200)
+        self.assertEqual(client_a.claim("worker", req_a["request_id"], **OPTIONS)[0], SCOPE)
+
+        review_b = self.post("/review", code, code=req_b["user_code"])
+        self.assertEqual(review_b.status_code, 200)
+        self.assertIn("<dd>github-guard</dd>", review_b.text)
+        self.assertIn("GH-7", review_b.text)
+        opts_b = options(review_b)
+        self.assertEqual([c["id"] for c in opts_b["allowCredentials"]],
+                         [self.trusts["github-guard", "owner"].anchor()["credential_id"]])
+        self.assertEqual(self.post("/approve", review_b, challenge=opts_b["challenge"],
+                                   credential=json.dumps(auth_a.credential(opts_b["challenge"]))).status_code, 403)
+        self.assertEqual(self.post("/approve", review_b, challenge=opts_b["challenge"],
+                                   credential=json.dumps(auth_b.credential(opts_b["challenge"]))).status_code, 200)
+        self.assertEqual(client_b.claim("worker", req_b["request_id"], **OPTIONS)[0], dict(SCOPE, sku="GH-7"))
+
+    def test_resync_existing_consumer_pin_from_code_screen_after_kit_reset(self):
+        token_b, config_b = registry()
+        self.config["apps"]["other"] = config_b["apps"]["warehouse"]
+        self.configure()
+        auth_a = self.auth
+        auth_b = Authenticator(ORIGIN)
+        client_b = Client(self.trusts["other", "owner"], token=token_b, resource_type="warehouse",
+                          resource_id="east", base_url=self.base)
+        code = self.enroll_app(self.callback(self.http.get("/login")), "warehouse", auth_a)
+        code = self.enroll_app(code, "other", auth_b)
+
+        # Simulate Kit storage restore missing the second app's pin while the consumer still holds it.
+        state = self.app.extensions["approval_state"]
+        state.run(lambda data, now: data["pins"].pop(
+            next(k for k, v in data["pins"].items()
+                 if isinstance(v, dict) and v.get("credential") == self.trusts["other", "owner"].anchor())))
+        code = self.http.get("/")
+        self.assertIn('<details class="apps" open>', code.text)
+        self.assertIn('value="other"', code.text)
+        synced = self.callback(self.post("/choose", code, app="other"))
+        self.assertIn("Enter the request code", synced.text)
+        self.assertNotIn("Create your passkey", synced.text)
+        self.assertNotIn('<details class="apps" open>', synced.text)
+
+        pending = client_b.prepare("worker", SCOPE, **OPTIONS)
+        review = self.post("/review", synced, code=pending["user_code"])
+        challenge = options(review)["challenge"]
+        self.assertEqual(self.post("/approve", review, challenge=challenge,
+                                   credential=json.dumps(auth_b.credential(challenge))).status_code, 200)
+        self.assertEqual(client_b.claim("worker", pending["request_id"], **OPTIONS)[0], SCOPE)
+
     def test_concurrent_final_decisions(self):
         self.configure()
         code = self.login()
