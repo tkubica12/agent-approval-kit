@@ -59,6 +59,7 @@ REQUIRED_FILES = frozenset({
     "kit/policy.py",
     "kit/push.py",
     "kit/store.py",
+    "kit/vault.py",
     "kit/web.py",
     "kit/templates/page.html",
     "kit/owner.css",

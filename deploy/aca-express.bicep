@@ -15,26 +15,45 @@ param image string = 'ghcr.io/tkubica12/agent-approval-kit:latest'
 @description('Public HTTPS origin registered with Google (no trailing slash). Defaults to the Container App FQDN when empty.')
 param origin string = ''
 
-param googleClientId string
+@description('Google OAuth client ID. Leave empty when loading from Key Vault via keyVaultUrl and googleClientIdSecretName.')
+param googleClientId string = ''
 
 @secure()
-param googleClientSecret string
+@description('Google OAuth client secret. Leave empty when loading from Key Vault via keyVaultUrl and googleClientSecretName.')
+param googleClientSecret string = ''
 
 @secure()
 param registry object
 
 @secure()
-@description('Optional base64url P-256 VAPID private key (32 raw bytes, 43 chars). Leave empty to disable Web Push.')
+@description('Optional base64url P-256 VAPID private key (32 raw bytes, 43 chars). Leave empty to disable Web Push or load from Key Vault.')
 param vapidPrivateKey string = ''
 
 param vapidSubject string = ''
 param pushOrigins string = ''
 
+@description('Optional Azure Key Vault URI (https://<vault>.vault.azure.net/) read at runtime by the Container App managed identity.')
+param keyVaultUrl string = ''
+
+@description('Optional Key Vault secret name for KIT_GOOGLE_CLIENT_ID when googleClientId is empty.')
+param googleClientIdSecretName string = ''
+
+@description('Optional Key Vault secret name for KIT_GOOGLE_CLIENT_SECRET when googleClientSecret is empty.')
+param googleClientSecretName string = ''
+
+@description('Optional Key Vault secret name for KIT_VAPID_PRIVATE_KEY when vapidPrivateKey is empty and Web Push is configured.')
+param vapidPrivateKeySecretName string = ''
+
 var blobDataContributorRole = subscriptionResourceId(
   'Microsoft.Authorization/roleDefinitions',
   'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 )
+var hasGoogleClientId = !empty(googleClientId)
+var hasGoogleClientSecret = !empty(googleClientSecret)
 var hasVapidKey = !empty(vapidPrivateKey)
+var hasKeyVault = !empty(keyVaultUrl)
+var hasPushSettings = !empty(vapidSubject) && !empty(pushOrigins)
+var hasKeyVaultVapid = !hasVapidKey && hasKeyVault && hasPushSettings && !empty(vapidPrivateKeySecretName)
 
 resource storage 'Microsoft.Storage/storageAccounts@2024-01-01' = {
   name: 'ak${uniqueString(resourceGroup().id, name)}'
@@ -159,14 +178,16 @@ resource app 'Microsoft.App/containerApps@2026-03-02-preview' = {
       secrets: concat(
         [
           {
-            name: 'google-client-secret'
-            value: googleClientSecret
-          }
-          {
             name: 'kit-config'
             value: string(registry)
           }
         ],
+        hasGoogleClientSecret ? [
+          {
+            name: 'google-client-secret'
+            value: googleClientSecret
+          }
+        ] : [],
         hasVapidKey ? [
           {
             name: 'vapid-private-key'
@@ -187,15 +208,33 @@ resource app 'Microsoft.App/containerApps@2026-03-02-preview' = {
           env: concat(
             [
               { name: 'KIT_ORIGIN', value: empty(origin) ? 'https://${name}.${environment.properties.defaultDomain}' : origin }
-              { name: 'KIT_GOOGLE_CLIENT_ID', value: googleClientId }
-              { name: 'KIT_GOOGLE_CLIENT_SECRET', secretRef: 'google-client-secret' }
               { name: 'KIT_BLOB_URL', value: '${storage.properties.primaryEndpoints.blob}${approvalsContainer.name}' }
               { name: 'KIT_CONFIG', secretRef: 'kit-config' }
               { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
               { name: 'KIT_CLEANUP_INTERVAL_SECONDS', value: '0' }
             ],
+            hasGoogleClientId ? [
+              { name: 'KIT_GOOGLE_CLIENT_ID', value: googleClientId }
+            ] : [],
+            hasGoogleClientSecret ? [
+              { name: 'KIT_GOOGLE_CLIENT_SECRET', secretRef: 'google-client-secret' }
+            ] : [],
+            hasKeyVault ? [
+              { name: 'KIT_KEY_VAULT_URL', value: keyVaultUrl }
+            ] : [],
+            hasKeyVault && !hasGoogleClientId && !empty(googleClientIdSecretName) ? [
+              { name: 'KIT_GOOGLE_CLIENT_ID_SECRET_NAME', value: googleClientIdSecretName }
+            ] : [],
+            hasKeyVault && !hasGoogleClientSecret && !empty(googleClientSecretName) ? [
+              { name: 'KIT_GOOGLE_CLIENT_SECRET_NAME', value: googleClientSecretName }
+            ] : [],
+            hasKeyVaultVapid ? [
+              { name: 'KIT_VAPID_PRIVATE_KEY_SECRET_NAME', value: vapidPrivateKeySecretName }
+            ] : [],
             hasVapidKey ? [
               { name: 'KIT_VAPID_PRIVATE_KEY', secretRef: 'vapid-private-key' }
+            ] : [],
+            (hasVapidKey || hasKeyVaultVapid) ? [
               { name: 'KIT_VAPID_SUBJECT', value: vapidSubject }
               { name: 'KIT_PUSH_ORIGINS', value: pushOrigins }
             ] : []

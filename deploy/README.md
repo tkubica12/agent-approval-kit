@@ -28,14 +28,16 @@ The template provisions:
   `allowSharedKeyAccess: false`) associated with an **Enforced** Network
   Security Perimeter whose inbound rule admits managed identities of the
   subscription.
-* All secrets (`KIT_GOOGLE_CLIENT_SECRET`, `KIT_CONFIG` and optional
+* Secrets (`KIT_CONFIG`, and optionally direct `KIT_GOOGLE_CLIENT_SECRET` /
   `KIT_VAPID_PRIVATE_KEY`) supplied via Container Apps `secretRef` environment
-  variables without Secret volumes.
+  variables without Secret volumes, **or** loaded directly at runtime from Azure
+  Key Vault via Managed Identity (`KIT_KEY_VAULT_URL` + secret names).
 
 Create a private parameters file with `name`, `image` (pin an immutable release
-tag such as `ghcr.io/tkubica12/agent-approval-kit:v1.0.0`), `googleClientId`,
-`googleClientSecret`, `registry` (an object, not JSON text), and optional
-`origin` / Web Push parameters:
+tag such as `ghcr.io/tkubica12/agent-approval-kit:v1.0.0`), `registry` (an
+object, not JSON text), either direct `googleClientId` / `googleClientSecret`
+or Key Vault parameters (`keyVaultUrl`, `googleClientIdSecretName`,
+`googleClientSecretName`), and optional `origin` / Web Push parameters:
 
 ```sh
 az deployment group create --subscription "$subscription" --resource-group "$group" \
@@ -45,6 +47,27 @@ az deployment group create --subscription "$subscription" --resource-group "$gro
 
 Use the returned `enrollmentPrincipalId` to allowlist the Kit identity on each
 consumer enrollment endpoint.
+
+### Optional Key Vault secrets with Enforced NSP
+
+To avoid granting a CI/CD OIDC deployment identity read access to secrets (and
+without enabling ARM `enabledForTemplateDeployment`), associate a private Azure
+Key Vault (`publicNetworkAccess: 'Disabled'`, `enableRbacAuthorization: true`)
+with an **Enforced** Network Security Perimeter whose inbound rule admits
+managed identities of the subscription, and assign `Key Vault Secrets User`
+solely to the Kit user-assigned managed identity (`enrollmentPrincipalId`).
+Pass `keyVaultUrl` (`KIT_KEY_VAULT_URL`, `https://<vault>.vault.azure.net/`)
+together with `googleClientIdSecretName` (`KIT_GOOGLE_CLIENT_ID_SECRET_NAME`),
+`googleClientSecretName` (`KIT_GOOGLE_CLIENT_SECRET_NAME`) and, when Web Push
+is enabled (`vapidSubject` and `pushOrigins` both set),
+`vapidPrivateKeySecretName` (`KIT_VAPID_PRIVATE_KEY_SECRET_NAME`). At startup
+the Kit acquires a token for `https://vault.azure.net/.default` using
+`AZURE_CLIENT_ID` and reads those secrets directly over HTTPS without redirects
+or ambient proxies. `KIT_KEY_VAULT_URL` is accepted only in Azure/Blob mode
+(`KIT_BLOB_URL`), never with local SQLite (`KIT_DB`). Direct environment
+variables (`KIT_GOOGLE_CLIENT_ID`, `KIT_GOOGLE_CLIENT_SECRET`,
+`KIT_VAPID_PRIVATE_KEY`) continue to work unchanged and take precedence when
+set.
 
 ACA Express does not currently support custom domains natively. Leave `origin`
 empty to use the default Container App HTTPS FQDN, or place your own HTTPS
@@ -200,10 +223,12 @@ Omit all three settings for manual codes only. To enable pairing:
 
 `deploy/main.bicep` accepts `vapidKeyReference` (an App Service Key Vault
 reference, **not the key**), `vapidSubject` and `pushOrigins`.
-`deploy/aca-express.bicep` accepts `vapidPrivateKey` (stored as a Container App
-secret and passed via `secretRef` to `KIT_VAPID_PRIVATE_KEY`), `vapidSubject`
-and `pushOrigins`. Grant the Functions identity read access to that dedicated
-secret only. Validate delivery separately; browser and provider support varies.
+`deploy/aca-express.bicep` accepts either direct `vapidPrivateKey` (stored as a
+Container App secret and passed via `secretRef` to `KIT_VAPID_PRIVATE_KEY`) or
+`keyVaultUrl` + `vapidPrivateKeySecretName` (loaded at runtime via Managed
+Identity), together with `vapidSubject` and `pushOrigins`. Grant the Functions
+or Container App identity read access to that dedicated secret only. Validate
+delivery separately; browser and provider support varies.
 Invalid settings disable notifications, never the manual review requirement.
 
 One browser per owner can be paired for up to 90 days and receives generic

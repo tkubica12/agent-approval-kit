@@ -27,8 +27,9 @@ PROVIDERS = {
 }
 
 
-def configured():
-    key, subject, origins = (os.getenv(k, "") for k in ("KIT_VAPID_PRIVATE_KEY", "KIT_VAPID_SUBJECT", "KIT_PUSH_ORIGINS"))
+def configured(key=None):
+    key = os.getenv("KIT_VAPID_PRIVATE_KEY", "") if key is None else key
+    subject, origins = (os.getenv(k, "") for k in ("KIT_VAPID_SUBJECT", "KIT_PUSH_ORIGINS"))
     if not any((key, subject, origins)):
         return None
     try:
