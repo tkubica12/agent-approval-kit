@@ -73,7 +73,11 @@ The ZIP builder resolves binary wheels for CPython 3.12 Linux x86-64 and
 includes only runtime sources, dependencies and license. Use a Linux-compatible
 Python environment and archive the verified ZIP and its SHA-256 for exact
 redeployment. Direct dependencies are pinned; transitive resolution may change
-between builds.
+between builds. Prebuilt Flex Consumption packages
+(`agent-approval-kit-<tag>-flex-py312-linux-x86_64.zip`) and `SHA256SUMS.txt`
+are published with [GitHub Releases](https://github.com/tkubica12/agent-approval-kit/releases);
+verify the download with `sha256sum -c SHA256SUMS.txt` before deploying with
+`--build-remote false`.
 See [Functions infrastructure guidance](https://learn.microsoft.com/azure/azure-functions/functions-infrastructure-as-code).
 
 For an existing Flex app set `KIT_ORIGIN`, `KIT_GOOGLE_CLIENT_ID`,
@@ -104,14 +108,22 @@ only, use `http://localhost:8080` with `http://localhost:8080/callback`.
 Server-to-server HTTP is only for loopback or isolated single-label container
 hosts with explicit ports. Do not expose that network to the agent.
 
+Pull a published container image from GHCR (stable tags also publish
+`<major>.<minor>` and `latest`):
+
+```sh
+docker pull ghcr.io/tkubica12/agent-approval-kit:<tag>
+```
+
+Or build locally with a pip configuration for your approved feed:
+
 ```powershell
 docker build --secret "id=pip_config,src=$pipConfig" -t approval-kit .
 docker run --rm --env-file $privateEnv -p 127.0.0.1:8080:8080 `
   --mount source=approval-data,target=/data approval-kit
 ```
 
-Use a pip configuration for your approved feed. The build secret is not baked
-into the image. For a native single-host run, install `requirements-local.txt`,
+The build secret is not baked into the image. For a native single-host run, install `requirements-local.txt`,
 set the same environment plus an absolute `KIT_DB` path and run `python -m kit`
 on an isolated host. Waitress listens on port 8080 on all interfaces.
 

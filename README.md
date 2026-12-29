@@ -20,6 +20,15 @@ storage. A smaller [Docker and SQLite option](deploy/README.md#docker-and-sqlite
 runs the same Python application on a single host. Neither needs a message
 broker, database server, push service or shared consumer database.
 
+Prebuilt release artifacts are published for tagged releases:
+
+* **Container image (GHCR):** `docker pull ghcr.io/tkubica12/agent-approval-kit:<tag>`
+  (stable releases also publish `<major>.<minor>` and `latest`).
+* **Azure Functions Flex Consumption ZIP:** download
+  `agent-approval-kit-<tag>-flex-py312-linux-x86_64.zip` and `SHA256SUMS.txt`
+  from [GitHub Releases](https://github.com/tkubica12/agent-approval-kit/releases),
+  verify with `sha256sum -c SHA256SUMS.txt`, and deploy with `--build-remote false`.
+
 Open the configured origin on a trusted device outside the agent's control.
 Sign in with the allowlisted Google account. On your first visit, choose an
 application if more than one is configured, create a passkey and confirm with

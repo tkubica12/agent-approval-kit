@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-and-package:
+    name: Tests and Flex Consumption ZIP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -v
+
+      - name: Build and verify Flex Consumption ZIP
+        run: |
+          set -euo pipefail
+          python deploy/package.py --output dist/approval-kit.zip --checksums dist/SHA256SUMS.txt
+          python deploy/package.py --verify dist/approval-kit.zip --checksums dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+  docker:
+    name: Docker build and smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: agent-approval-kit:ci
+
+      - name: Smoke test container image
+        run: |
+          set -euo pipefail
+          USER_CFG="$(docker image inspect --format '{{.Config.User}}' agent-approval-kit:ci)"
+          test "${USER_CFG}" = "10001:10001"
+          docker run --rm --entrypoint python agent-approval-kit:ci -c '
+          import hashlib, json, os, secrets, subprocess, sys, time, urllib.error, urllib.request
+
+          assert os.getuid() == 10001 and os.getuid() != 0, f"unexpected uid: {os.getuid()}"
+          assert os.getgid() == 10001 and os.getgid() != 0, f"unexpected gid: {os.getgid()}"
+
+          import approval_kit, kit, waitress
+
+          try:
+              kit.create_app()
+          except (KeyError, ValueError):
+              pass
+          else:
+              raise AssertionError("create_app must fail closed without configuration")
+
+          token = secrets.token_urlsafe(32)
+          config = {
+              "users": {"owner": {"email": "owner@example.org"}},
+              "apps": {"smoke": {
+                  "audience": "smoke",
+                  "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+                  "enrollment_url": "http://consumer:8080/enroll",
+                  "enrollment_token": secrets.token_urlsafe(32),
+                  "resources": [{"type": "item", "id": "one", "owner": "owner", "operations": {}}],
+              }},
+          }
+          env = os.environ.copy()
+          env.update({
+              "KIT_ORIGIN": "https://reviews.example.org",
+              "KIT_GOOGLE_CLIENT_ID": "smoke.apps.example.org",
+              "KIT_GOOGLE_CLIENT_SECRET": "smoke-secret",
+              "KIT_CONFIG": json.dumps(config),
+          })
+          proc = subprocess.Popen([sys.executable, "-m", "kit"], env=env)
+          try:
+              for _ in range(50):
+                  if proc.poll() is not None:
+                      raise AssertionError(f"server exited prematurely with code {proc.returncode}")
+                  try:
+                      with urllib.request.urlopen("http://127.0.0.1:8080/", timeout=2) as response:
+                          assert response.status == 200
+                          assert response.headers.get("Cache-Control") == "no-store"
+                          assert "frame-ancestors" in (response.headers.get("Content-Security-Policy") or "")
+                          break
+                  except OSError:
+                      time.sleep(0.1)
+              else:
+                  raise AssertionError("server did not start listening on port 8080")
+
+              try:
+                  urllib.request.urlopen("http://127.0.0.1:8080/access/v1/requests/unknown", timeout=2)
+              except urllib.error.HTTPError as err:
+                  assert err.code == 401, f"expected 401, got {err.code}"
+              else:
+                  raise AssertionError("unauthenticated API call must return 401")
+
+              db_stat = os.stat(env["KIT_DB"])
+              assert db_stat.st_uid == 10001
+          finally:
+              proc.terminate()
+              proc.wait(timeout=10)
+          '
