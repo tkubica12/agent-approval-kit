@@ -69,13 +69,17 @@ jobs:
           set -euo pipefail
           USER_CFG="$(docker image inspect --format '{{.Config.User}}' agent-approval-kit:ci)"
           test "${USER_CFG}" = "10001:10001"
+          ! docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' agent-approval-kit:ci | grep -q '^KIT_DB='
           docker run --rm --entrypoint python agent-approval-kit:ci -c '
           import hashlib, json, os, secrets, subprocess, sys, time, urllib.error, urllib.request
 
           assert os.getuid() == 10001 and os.getuid() != 0, f"unexpected uid: {os.getuid()}"
           assert os.getgid() == 10001 and os.getgid() != 0, f"unexpected gid: {os.getgid()}"
+          assert "KIT_DB" not in os.environ, "KIT_DB must not be hardcoded in image ENV"
 
-          import approval_kit, kit, waitress
+          import approval_kit, azure.identity, azure.storage.blob, kit, waitress
+          from kit import __main__ as entrypoint
+          from kit.store import BlobStore
 
           try:
               kit.create_app()
@@ -84,6 +88,53 @@ jobs:
           else:
               raise AssertionError("create_app must fail closed without configuration")
 
+          # Validate Azure/Blob configuration without KIT_DB.
+          azure_config = {
+              "users": {"owner": {"email": "owner@example.org"}},
+              "apps": {"smoke": {
+                  "audience": "smoke",
+                  "entra": {
+                      "tenant_id": "00000000-0000-0000-0000-000000000001",
+                      "audience": "00000000-0000-0000-0000-000000000002",
+                      "client_id": "00000000-0000-0000-0000-000000000003",
+                      "object_id": "00000000-0000-0000-0000-000000000004",
+                  },
+                  "enrollment_url": "https://consumer.example.org/enroll",
+                  "enrollment_resource": "api://00000000-0000-0000-0000-000000000005",
+                  "resources": [{"type": "item", "id": "one", "owner": "owner", "operations": {}}],
+              }},
+          }
+          saved_env = os.environ.copy()
+          try:
+              os.environ.update({
+                  "KIT_ORIGIN": "https://reviews.example.org",
+                  "KIT_BLOB_URL": "https://syntheticstore.blob.core.windows.net/approvals",
+                  "AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000010",
+                  "KIT_GOOGLE_CLIENT_ID": "smoke.apps.example.org",
+                  "KIT_GOOGLE_CLIENT_SECRET": "smoke-secret",
+                  "KIT_CONFIG": json.dumps(azure_config),
+              })
+              azure_app = kit.create_app()
+              store = azure_app.extensions["approval_state"].store
+              assert isinstance(store, BlobStore)
+              assert entrypoint.cleanup_interval(store) == 0
+              health = azure_app.test_client().get("/healthz")
+              assert health.status_code == 200
+              assert health.get_json() == {"status": "ok"}
+              assert health.headers.get("Cache-Control") == "no-store"
+
+              os.environ["KIT_DB"] = "/data/approvals.db"
+              try:
+                  kit.create_app()
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("create_app must reject both KIT_BLOB_URL and KIT_DB")
+          finally:
+              os.environ.clear()
+              os.environ.update(saved_env)
+
+          # Validate local SQLite mode with explicit KIT_DB=/data/approvals.db and /healthz.
           token = secrets.token_urlsafe(32)
           config = {
               "users": {"owner": {"email": "owner@example.org"}},
@@ -97,6 +148,7 @@ jobs:
           }
           env = os.environ.copy()
           env.update({
+              "KIT_DB": "/data/approvals.db",
               "KIT_ORIGIN": "https://reviews.example.org",
               "KIT_GOOGLE_CLIENT_ID": "smoke.apps.example.org",
               "KIT_GOOGLE_CLIENT_SECRET": "smoke-secret",
@@ -108,15 +160,20 @@ jobs:
                   if proc.poll() is not None:
                       raise AssertionError(f"server exited prematurely with code {proc.returncode}")
                   try:
-                      with urllib.request.urlopen("http://127.0.0.1:8080/", timeout=2) as response:
+                      with urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=2) as response:
                           assert response.status == 200
+                          assert json.loads(response.read()) == {"status": "ok"}
                           assert response.headers.get("Cache-Control") == "no-store"
-                          assert "frame-ancestors" in (response.headers.get("Content-Security-Policy") or "")
                           break
                   except OSError:
                       time.sleep(0.1)
               else:
                   raise AssertionError("server did not start listening on port 8080")
+
+              with urllib.request.urlopen("http://127.0.0.1:8080/", timeout=2) as response:
+                  assert response.status == 200
+                  assert response.headers.get("Cache-Control") == "no-store"
+                  assert "frame-ancestors" in (response.headers.get("Content-Security-Policy") or "")
 
               try:
                   urllib.request.urlopen("http://127.0.0.1:8080/access/v1/requests/unknown", timeout=2)

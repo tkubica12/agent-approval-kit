@@ -87,6 +87,7 @@ REQUIRED_PACKAGES = (
 )
 
 EXPECTED_HTTP_ROUTES = frozenset({
+    ("GET", "/healthz"),
     ("POST", "/access/v1/evaluation"),
     ("POST", "/access/v1/requests"),
     ("GET", "/access/v1/requests/<key>"),
@@ -358,7 +359,8 @@ def verify_archive(
         if client_constants.get("EVALUATE") != "/access/v1/evaluation" or client_constants.get("REQUESTS") != "/access/v1/requests":
             raise ValueError("Unexpected API path constants in approval_kit/client.py")
 
-        routes = _extract_blueprint_routes(archive.read("kit/api.py").decode("utf-8"), "api", client_constants)
+        routes = _extract_blueprint_routes(archive.read("kit/__init__.py").decode("utf-8"), "app", client_constants)
+        routes |= _extract_blueprint_routes(archive.read("kit/api.py").decode("utf-8"), "api", client_constants)
         routes |= _extract_blueprint_routes(archive.read("kit/web.py").decode("utf-8"), "web", client_constants)
         missing_routes = sorted(EXPECTED_HTTP_ROUTES - routes)
         if missing_routes:

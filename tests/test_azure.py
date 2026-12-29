@@ -16,9 +16,10 @@ from azure.functions import HttpRequest
 from approval_kit import Unavailable
 from approval_kit.client import EVALUATE
 from approval_kit.proof import challenge_for, digest, encode, registered
-from kit import api, create_app
+from kit import __main__ as entrypoint
+from kit import api, create_app, oidc
 from kit.policy import Policy
-from kit.store import BlobStore
+from kit.store import BlobStore, SQLiteStore
 from tests.fixtures import CLIENT, EMAIL, ORIGIN, Authenticator, Identity, registry
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "deploy" / "registry.example.json"
@@ -275,3 +276,157 @@ class Azure(unittest.TestCase):
             stored = state.store.read("installation")
             self.assertEqual(list(stored["requests"].keys()), ["live"])
             self.assertIn("warehouse:owner", stored["pins"])
+
+    def test_healthz_returns_ok_without_storage_or_secrets(self):
+        config = json.loads(EXAMPLE.read_text("utf-8"))
+        secret = "super-secret-google-value"
+        env = dict(KIT_ORIGIN=ORIGIN, KIT_BLOB_URL="https://syntheticstore.blob.core.windows.net/approvals",
+                   KIT_GOOGLE_CLIENT_ID=CLIENT, KIT_GOOGLE_CLIENT_SECRET=secret, KIT_CONFIG=json.dumps(config))
+        with patch.dict(os.environ, env, clear=True), \
+                patch("azure.storage.blob.ContainerClient.from_container_url") as container:
+            app = create_app()
+        blob = container.return_value.get_blob_client.return_value
+        response = app.test_client().get("/healthz")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {"status": "ok"})
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+        self.assertNotIn(secret, response.get_data(as_text=True))
+        blob.download_blob.assert_not_called()
+        blob.upload_blob.assert_not_called()
+        self.assertEqual(app.test_client().post("/healthz").status_code, 405)
+
+    def test_storage_backend_selection_and_aca_guard(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = dict(KIT_ORIGIN=ORIGIN, KIT_GOOGLE_CLIENT_ID=CLIENT, KIT_GOOGLE_CLIENT_SECRET="test-only",
+                        KIT_CONFIG=json.dumps(registry()[1]))
+            with patch.dict(os.environ, base, clear=True), self.assertRaises(ValueError):
+                create_app()
+            both = dict(base, KIT_DB=str(Path(temp, "kit.db")),
+                        KIT_BLOB_URL="https://syntheticstore.blob.core.windows.net/approvals")
+            with patch.dict(os.environ, both, clear=True), self.assertRaises(ValueError):
+                create_app()
+            aca_sqlite = dict(base, KIT_DB=str(Path(temp, "kit.db")), CONTAINER_APP_NAME="approval-kit")
+            with patch.dict(os.environ, aca_sqlite, clear=True), self.assertRaises(ValueError):
+                create_app()
+
+    def test_blob_store_uses_azure_client_id_when_set(self):
+        url = "https://syntheticstore.blob.core.windows.net/approvals"
+        client_id = "00000000-0000-0000-0000-000000000010"
+        with patch.dict(os.environ, {}, clear=True), \
+                patch("azure.identity.ManagedIdentityCredential") as cred, \
+                patch("azure.storage.blob.ContainerClient.from_container_url") as from_url:
+            BlobStore(url)
+            cred.assert_called_once_with()
+            from_url.assert_called_once_with(url, credential=cred.return_value)
+
+        with patch.dict(os.environ, {"AZURE_CLIENT_ID": "   "}, clear=True), \
+                patch("azure.identity.ManagedIdentityCredential") as cred, \
+                patch("azure.storage.blob.ContainerClient.from_container_url"):
+            BlobStore(url)
+            cred.assert_called_once_with()
+
+        with patch.dict(os.environ, {"AZURE_CLIENT_ID": f" {client_id} "}, clear=True), \
+                patch("azure.identity.ManagedIdentityCredential") as cred, \
+                patch("azure.storage.blob.ContainerClient.from_container_url") as from_url:
+            BlobStore(url)
+            cred.assert_called_once_with(client_id=client_id)
+            from_url.assert_called_once_with(url, credential=cred.return_value)
+
+    def test_oidc_sync_uses_azure_client_id_when_set(self):
+        config = json.loads(EXAMPLE.read_text("utf-8"))
+        azure_app = config["apps"]["warehouse"]
+        client_id = "00000000-0000-0000-0000-000000000020"
+        env = dict(KIT_ORIGIN=ORIGIN, KIT_BLOB_URL="https://syntheticstore.blob.core.windows.net/approvals",
+                   KIT_GOOGLE_CLIENT_ID=CLIENT, KIT_GOOGLE_CLIENT_SECRET="test-only", KIT_CONFIG=json.dumps(config))
+        with patch.dict(os.environ, env, clear=True), patch("azure.storage.blob.ContainerClient.from_container_url"):
+            flask_app = create_app()
+
+        def run_sync(extra_env):
+            with patch.dict(os.environ, extra_env, clear=True), \
+                    patch("azure.identity.ManagedIdentityCredential") as cred, \
+                    patch("kit.oidc.exchange_json", return_value={"issuer": "ok"}) as exchange:
+                cred.return_value.__enter__.return_value.get_token.return_value = SimpleNamespace(token="mi-token")
+                with flask_app.test_request_context("/callback"):
+                    from flask import g
+                    g.diagnostic_id = "0" * 32
+                    with self.assertLogs("approval", "WARNING"):
+                        result = oidc.sync(azure_app, "owner", {"challenge": "c", "id_token": "t"})
+                self.assertEqual(result, {"issuer": "ok"})
+                cred.return_value.__enter__.return_value.get_token.assert_called_once_with(
+                    azure_app["enrollment_resource"] + "/.default"
+                )
+                self.assertEqual(exchange.call_args.kwargs["headers"]["Authorization"], "Bearer mi-token")
+                return cred
+
+        run_sync({}).assert_called_once_with()
+        run_sync({"AZURE_CLIENT_ID": client_id}).assert_called_once_with(client_id=client_id)
+
+    def test_entrypoint_bind_port_and_cleanup_interval(self):
+        blob_store = BlobStore.__new__(BlobStore)
+        sqlite_store = SQLiteStore.__new__(SQLiteStore)
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(entrypoint.bind_host(), "0.0.0.0")
+            self.assertEqual(entrypoint.listen_port(), 8080)
+            self.assertEqual(entrypoint.cleanup_interval(blob_store), 0)
+            self.assertEqual(entrypoint.cleanup_interval(sqlite_store), 86400)
+
+        with patch.dict(os.environ, {"PORT": "9090", "KIT_BIND": "127.0.0.1"}, clear=True):
+            self.assertEqual(entrypoint.bind_host(), "127.0.0.1")
+            self.assertEqual(entrypoint.listen_port(), 9090)
+
+        with patch.dict(os.environ, {"KIT_PORT": "8081", "PORT": "9090"}, clear=True):
+            self.assertEqual(entrypoint.listen_port(), 8081)
+
+        with patch.dict(os.environ, {"KIT_CLEANUP_INTERVAL_SECONDS": "0"}, clear=True):
+            self.assertEqual(entrypoint.cleanup_interval(sqlite_store), 0)
+
+        with patch.dict(os.environ, {"KIT_CLEANUP_INTERVAL_SECONDS": "300"}, clear=True):
+            self.assertEqual(entrypoint.cleanup_interval(blob_store), 300)
+
+        for bad_port in ("0", "65536", "invalid"):
+            with patch.dict(os.environ, {"KIT_PORT": bad_port}, clear=True), self.assertRaises(ValueError):
+                entrypoint.listen_port()
+
+        for bad_interval in ("-1", "invalid"):
+            with patch.dict(os.environ, {"KIT_CLEANUP_INTERVAL_SECONDS": bad_interval}, clear=True), \
+                    self.assertRaises(ValueError):
+                entrypoint.cleanup_interval(blob_store)
+
+        state = SimpleNamespace(store=blob_store, cleanup=Mock())
+        fake_app = SimpleNamespace(extensions={"approval_state": state})
+        fake_server = Mock()
+        with patch.dict(os.environ, {"PORT": "8090"}, clear=True), \
+                patch.object(entrypoint, "create_app", return_value=fake_app), \
+                patch.object(entrypoint, "create_server", return_value=fake_server) as create_srv:
+            entrypoint.main()
+        create_srv.assert_called_once_with(fake_app, host="0.0.0.0", port=8090, threads=8, max_request_body_size=32768)
+        fake_server.run.assert_called_once_with()
+        fake_server.close.assert_called_once_with()
+        state.cleanup.assert_not_called()
+
+        # Positive interval runs periodic cleanup while the server thread is alive.
+        cleaned = []
+        stop = []
+
+        def run_until_cleaned():
+            while not stop:
+                time.sleep(0.01)
+
+        def record_cleanup():
+            cleaned.append(True)
+            stop.append(True)
+
+        sqlite_state = SimpleNamespace(store=sqlite_store, cleanup=Mock(side_effect=record_cleanup))
+        sqlite_app = SimpleNamespace(extensions={"approval_state": sqlite_state})
+        threaded_server = Mock(run=Mock(side_effect=run_until_cleaned))
+        with patch.dict(os.environ, {"KIT_CLEANUP_INTERVAL_SECONDS": "0"}, clear=True), \
+                patch.object(entrypoint, "cleanup_interval", return_value=0.02), \
+                patch.object(entrypoint, "create_app", return_value=sqlite_app), \
+                patch.object(entrypoint, "create_server", return_value=threaded_server):
+            with self.assertRaises(RuntimeError):
+                entrypoint.main()
+        self.assertTrue(cleaned)
+        threaded_server.close.assert_called_once_with()

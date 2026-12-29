@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import secrets
 import time
 from http.client import HTTPException
@@ -99,9 +100,11 @@ def sync(app, owner, body):
     if "enrollment_resource" in app:
         from azure.identity import ManagedIdentityCredential
 
+        client_id = (os.getenv("AZURE_CLIENT_ID") or "").strip()
         started, outcome = time.monotonic(), "error"
         try:
-            with ManagedIdentityCredential() as identity:
+            credential = ManagedIdentityCredential(client_id=client_id) if client_id else ManagedIdentityCredential()
+            with credential as identity:
                 token = identity.get_token(app["enrollment_resource"] + "/.default").token
             outcome = "ok"
         finally:

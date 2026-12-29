@@ -1,6 +1,7 @@
 """One bounded state document per installation, updated transactionally."""
 
 import json
+import os
 import random
 import re
 import sqlite3
@@ -41,7 +42,9 @@ class BlobStore:
 
         if not re.fullmatch(r"https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/[a-z0-9-]{3,63}", url):
             raise ValueError("Expected a private container URL")
-        self.container = ContainerClient.from_container_url(url, credential=ManagedIdentityCredential())
+        client_id = (os.getenv("AZURE_CLIENT_ID") or "").strip()
+        credential = ManagedIdentityCredential(client_id=client_id) if client_id else ManagedIdentityCredential()
+        self.container = ContainerClient.from_container_url(url, credential=credential)
 
     def read(self, key):
         from azure.core.exceptions import ResourceNotFoundError

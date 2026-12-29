@@ -13,17 +13,21 @@ This is not a shared SaaS tenant boundary or an OAuth server.
 
 ## Deploy
 
-**Azure Functions Flex Consumption** is the primary deployment. Use the
-[deployment guide](deploy/README.md) and [example registry](deploy/registry.example.json)
-to provision a dedicated Function App with managed identity and private Blob
-storage. A smaller [Docker and SQLite option](deploy/README.md#docker-and-sqlite)
-runs the same Python application on a single host. Neither needs a message
-broker, database server, push service or shared consumer database.
+Use the [deployment guide](deploy/README.md) and [example registry](deploy/registry.example.json)
+to provision a dedicated installation for one trust group. A single container
+image (`ghcr.io/tkubica12/agent-approval-kit`) supports both **Azure Container
+Apps Express** (`deploy/aca-express.bicep` — scale-to-zero, user-assigned
+managed identity, private Blob storage protected by an Enforced Network Security
+Perimeter and Entra ID JWT authentication) and single-host **Docker and SQLite**
+with local tokens. **Azure Functions Flex Consumption** (`deploy/main.bicep`)
+remains supported. None of these options needs a message broker, database
+server, push service or shared consumer database.
 
 Prebuilt release artifacts are published for tagged releases:
 
-* **Container image (GHCR):** `docker pull ghcr.io/tkubica12/agent-approval-kit:<tag>`
-  (stable releases also publish `<major>.<minor>` and `latest`).
+* **Unified container image (GHCR):** `docker pull ghcr.io/tkubica12/agent-approval-kit:<tag>`
+  (stable releases also publish `<major>.<minor>` and `latest`). Works for both
+  Azure Container Apps Express (`KIT_BLOB_URL`) and local Docker (`KIT_DB=/data/approvals.db`).
 * **Azure Functions Flex Consumption ZIP:** download
   `agent-approval-kit-<tag>-flex-py312-linux-x86_64.zip` and `SHA256SUMS.txt`
   from [GitHub Releases](https://github.com/tkubica12/agent-approval-kit/releases),
@@ -158,8 +162,10 @@ consumer does not trust display text, a supplied key or a bare approval flag.
   Bind larger objects through a digest plus human-reviewable metadata and verify
   them again in the consumer. The caller fingerprint is a digest, not anonymization.
 * Requests and OIDC flows expire in five minutes, sessions in ten. The Kit rejects
-  expired handles on read and removes expired records on writes and via a daily
-  cleanup timer (03:00 UTC on Azure Functions; periodically in the local server).
+  expired handles on read and removes expired records on writes. Periodic cleanup
+  is controlled by `KIT_CLEANUP_INTERVAL_SECONDS` (default `0` on Azure/Blob so
+  stateless containers scale cleanly to zero, `86400` in local SQLite mode;
+  03:00 UTC timer on Azure Functions).
   Approval or denial immediately removes the displayed parameters from the Kit's
   record. The SDK replaces an expired snapshot on the next successful `prepare` or
   scrubs it on a matching `claim`. Include idle consumer stores in your retention

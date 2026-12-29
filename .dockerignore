@@ -1,6 +1,7 @@
 *
 !requirements-sdk.txt
 !requirements-local.txt
+!requirements-container.txt
 !approval_kit/
 !approval_kit/*.py
 !kit/

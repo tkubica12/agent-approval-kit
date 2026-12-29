@@ -6,6 +6,51 @@ a port, path or trailing slash. An origin change requires new WebAuthn
 enrollment. Use the same client ID in the [consumer](../README.md#consumer-sdk)
 but keep the client secret only in Kit settings.
 
+## Azure Container Apps Express
+
+[aca-express.bicep](aca-express.bicep) deploys the unified GHCR container image
+(`ghcr.io/tkubica12/agent-approval-kit:<tag>`) statelessly to an Azure Container
+Apps Express environment (`environmentMode: 'Express'`, no VNet). Use a separate
+installation for each trust group and follow the same Entra ID `Kit API`,
+reverse enrollment channel and registry setup described below.
+
+The template provisions:
+
+* An Express managed environment and Container App scaling between `0` and `4`
+  replicas (`concurrentRequests: '30'`) with an HTTP readiness probe on
+  `GET /healthz` (`200 {"status": "ok"}`, `Cache-Control: no-store`, no storage
+  or secret access) and `KIT_CLEANUP_INTERVAL_SECONDS=0` so idle replicas scale
+  cleanly to zero (expired records are filtered on every read and pruned on
+  every write).
+* A dedicated user-assigned managed identity (`AZURE_CLIENT_ID`) with Storage
+  Blob Data Contributor scoped to the private `approvals` container.
+* A private Storage Account (`publicNetworkAccess: 'Disabled'`,
+  `allowSharedKeyAccess: false`) associated with an **Enforced** Network
+  Security Perimeter whose inbound rule admits managed identities of the
+  subscription.
+* All secrets (`KIT_GOOGLE_CLIENT_SECRET`, `KIT_CONFIG` and optional
+  `KIT_VAPID_PRIVATE_KEY`) supplied via Container Apps `secretRef` environment
+  variables without Secret volumes.
+
+Create a private parameters file with `name`, `image` (pin an immutable release
+tag such as `ghcr.io/tkubica12/agent-approval-kit:v1.0.0`), `googleClientId`,
+`googleClientSecret`, `registry` (an object, not JSON text), and optional
+`origin` / Web Push parameters:
+
+```sh
+az deployment group create --subscription "$subscription" --resource-group "$group" \
+  --template-file deploy/aca-express.bicep --parameters "@$privateParameters" \
+  --query properties.outputs
+```
+
+Use the returned `enrollmentPrincipalId` to allowlist the Kit identity on each
+consumer enrollment endpoint.
+
+ACA Express does not currently support custom domains natively. Leave `origin`
+empty to use the default Container App HTTPS FQDN, or place your own HTTPS
+reverse proxy / Azure Front Door in front of the Container App and set `origin`
+to that public HTTPS origin (without a trailing slash).
+
 ## Azure Functions Flex Consumption
 
 Use a separate installation for each trust group. The template creates a
@@ -100,13 +145,15 @@ a trusted provisioning environment, never in an agent. The consumer sends
 the first token and verifies the second. Do not share credentials across
 applications. Only the Kit mounts its `/data` volume. Run one instance.
 
-Keep an environment file outside the checkout with `KIT_ORIGIN`,
-`KIT_GOOGLE_CLIENT_ID`, `KIT_GOOGLE_CLIENT_SECRET` and compact single-line
-`KIT_CONFIG`. The image sets `KIT_DB=/data/approvals.db`. Use HTTPS at the
-proxy, preserve the request Origin and disable caching. For local development
-only, use `http://localhost:8080` with `http://localhost:8080/callback`.
-Server-to-server HTTP is only for loopback or isolated single-label container
-hosts with explicit ports. Do not expose that network to the agent.
+Keep an environment file outside the checkout with `KIT_DB=/data/approvals.db`,
+`KIT_ORIGIN`, `KIT_GOOGLE_CLIENT_ID`, `KIT_GOOGLE_CLIENT_SECRET` and compact
+single-line `KIT_CONFIG`. The unified image does not hardcode `KIT_DB` so the
+same image can run on Azure with `KIT_BLOB_URL`; set `KIT_DB` explicitly for
+local SQLite runs. Use HTTPS at the proxy, preserve the request Origin and
+disable caching. For local development only, use `http://localhost:8080` with
+`http://localhost:8080/callback`. Server-to-server HTTP is only for loopback or
+isolated single-label container hosts with explicit ports. Do not expose that
+network to the agent.
 
 Pull a published container image from GHCR (stable tags also publish
 `<major>.<minor>` and `latest`):
@@ -119,13 +166,17 @@ Or build locally with a pip configuration for your approved feed:
 
 ```powershell
 docker build --secret "id=pip_config,src=$pipConfig" -t approval-kit .
-docker run --rm --env-file $privateEnv -p 127.0.0.1:8080:8080 `
+docker run --rm --env-file $privateEnv -e KIT_DB=/data/approvals.db -p 127.0.0.1:8080:8080 `
   --mount source=approval-data,target=/data approval-kit
 ```
 
-The build secret is not baked into the image. For a native single-host run, install `requirements-local.txt`,
-set the same environment plus an absolute `KIT_DB` path and run `python -m kit`
-on an isolated host. Waitress listens on port 8080 on all interfaces.
+The build secret is not baked into the image. Optional runtime settings:
+`KIT_BIND` (default `0.0.0.0`), `KIT_PORT` or `PORT` (default `8080`), and
+`KIT_CLEANUP_INTERVAL_SECONDS` (default `86400` for SQLite, `0` for Blob).
+`GET /healthz` returns `200 {"status": "ok"}` with `Cache-Control: no-store`.
+For a native single-host run, install `requirements-local.txt`, set the same
+environment plus an absolute `KIT_DB` path and run `python -m kit` on an
+isolated host. Waitress listens on port 8080 on all interfaces.
 
 ## Optional Web Push
 
@@ -147,11 +198,13 @@ Omit all three settings for manual codes only. To enable pairing:
 | `KIT_VAPID_SUBJECT` | An operator contact such as `mailto:security@example.org` or an HTTPS origin without a path. This is shared with the push provider. |
 | `KIT_PUSH_ORIGINS` | For Android Chrome: `https://fcm.googleapis.com`. A comma-separated subset of this origin, `https://updates.push.services.mozilla.com` and `https://web.push.apple.com` is supported. No ports, redirects, custom hosts or wildcard domains. |
 
-The template accepts `vapidKeyReference` (an App Service Key Vault reference,
-**not the key**), `vapidSubject` and `pushOrigins`. Grant the app identity read
-access to that dedicated secret only. Validate delivery separately; browser
-and provider support varies. Invalid settings disable notifications, never
-the manual review requirement.
+`deploy/main.bicep` accepts `vapidKeyReference` (an App Service Key Vault
+reference, **not the key**), `vapidSubject` and `pushOrigins`.
+`deploy/aca-express.bicep` accepts `vapidPrivateKey` (stored as a Container App
+secret and passed via `secretRef` to `KIT_VAPID_PRIVATE_KEY`), `vapidSubject`
+and `pushOrigins`. Grant the Functions identity read access to that dedicated
+secret only. Validate delivery separately; browser and provider support varies.
+Invalid settings disable notifications, never the manual review requirement.
 
 One browser per owner can be paired for up to 90 days and receives generic
 alerts for all of that owner's ready applications. A push subscription endpoint

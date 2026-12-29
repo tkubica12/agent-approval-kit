@@ -1,4 +1,4 @@
-"""Application factory shared by Azure Functions and local WSGI."""
+"""Application factory shared by container WSGI and Azure Functions."""
 
 import logging
 import os
@@ -17,7 +17,7 @@ from .web import website
 
 def create_app():
     blob, db = os.getenv("KIT_BLOB_URL"), os.getenv("KIT_DB")
-    if bool(blob) == bool(db) or (os.getenv("WEBSITE_INSTANCE_ID") and not blob):
+    if bool(blob) == bool(db) or ((os.getenv("WEBSITE_INSTANCE_ID") or os.getenv("CONTAINER_APP_NAME")) and not blob):
         raise ValueError("Configure one storage backend; Azure requires Blob storage")
     policy = Policy(os.environ["KIT_ORIGIN"], loads(os.environ["KIT_CONFIG"]), azure=bool(blob))
     google = Google(policy.origin, os.environ["KIT_GOOGLE_CLIENT_ID"], os.environ["KIT_GOOGLE_CLIENT_SECRET"])
@@ -28,6 +28,10 @@ def create_app():
     push = configured()
     app.register_blueprint(routes(policy, state, push))
     app.register_blueprint(website(policy, state, google, push))
+
+    @app.get("/healthz")
+    def healthz():
+        return {"status": "ok"}
 
     @app.after_request
     def protect(response):
