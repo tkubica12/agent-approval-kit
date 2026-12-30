@@ -292,7 +292,7 @@ class Web(unittest.TestCase):
         with self.assertLogs("approval", "WARNING") as events, patch("kit.oidc.fetch", side_effect=self.exchange) as calls:
             self.http.get("/", headers={"X-Approval-Diagnostic-Id": "a" * 32})
             self.login()
-        records = [json.loads(r.getMessage()) for r in events.records]
+        records = [data for r in events.records if (data := json.loads(r.getMessage()))["event"] == "approval.enrollment"]
         ids = {r["diagnostic_id"] for r in records}
         self.assertEqual(len(ids), 1)
         diagnostic_id = ids.pop()

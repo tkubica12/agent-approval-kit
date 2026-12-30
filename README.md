@@ -16,11 +16,10 @@ This is not a shared SaaS tenant boundary or an OAuth server.
 Use the [deployment guide](deploy/README.md) and [example registry](deploy/registry.example.json)
 to provision a dedicated installation for one trust group. A single container
 image (`ghcr.io/tkubica12/agent-approval-kit`) supports both **Azure Container
-Apps Express** (`deploy/aca-express.bicep` — scale-to-zero, user-assigned
+Apps Express** (`deploy/main.bicep` — scale-to-zero, user-assigned
 managed identity, private Blob storage protected by an Enforced Network Security
 Perimeter and Entra ID JWT authentication) and single-host **Docker and SQLite**
-with local tokens. **Azure Functions Flex Consumption** (`deploy/main.bicep`)
-remains supported. None of these options needs a message broker, database
+with local tokens. Neither option needs a message broker, database
 server, push service or shared consumer database.
 
 Prebuilt release artifacts are published for tagged releases:
@@ -28,10 +27,6 @@ Prebuilt release artifacts are published for tagged releases:
 * **Unified container image (GHCR):** `docker pull ghcr.io/tkubica12/agent-approval-kit:<tag>`
   (stable releases also publish `<major>.<minor>` and `latest`). Works for both
   Azure Container Apps Express (`KIT_BLOB_URL`) and local Docker (`KIT_DB=/data/approvals.db`).
-* **Azure Functions Flex Consumption ZIP:** download
-  `agent-approval-kit-<tag>-flex-py312-linux-x86_64.zip` and `SHA256SUMS.txt`
-  from [GitHub Releases](https://github.com/tkubica12/agent-approval-kit/releases),
-  verify with `sha256sum -c SHA256SUMS.txt`, and deploy with `--build-remote false`.
 
 Open the configured origin on a trusted device outside the agent's control.
 Sign in with the allowlisted Google account. On your first visit, choose an
@@ -66,7 +61,7 @@ bookmarked site.
 
 Copy `approval_kit/`, [LICENSE](LICENSE) and [requirements-sdk.txt](requirements-sdk.txt)
 from the same pinned commit into the application's import root. Include the
-package and license in the Functions ZIP or Docker image. Run
+package and license in the consumer's deployment. Run
 `python -m pip install -r requirements-sdk.txt` in the consumer environment.
 The SDK does not require Flask, Azure or a database library.
 
@@ -164,8 +159,7 @@ consumer does not trust display text, a supplied key or a bare approval flag.
 * Requests and OIDC flows expire in five minutes, sessions in ten. The Kit rejects
   expired handles on read and removes expired records on writes. Periodic cleanup
   is controlled by `KIT_CLEANUP_INTERVAL_SECONDS` (default `0` on Azure/Blob so
-  stateless containers scale cleanly to zero, `86400` in local SQLite mode;
-  03:00 UTC timer on Azure Functions).
+  stateless containers scale cleanly to zero, `86400` in local SQLite mode).
   Approval or denial immediately removes the displayed parameters from the Kit's
   record. The SDK replaces an expired snapshot on the next successful `prepare` or
   scrubs it on a matching `claim`. Include idle consumer stores in your retention

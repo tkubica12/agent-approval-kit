@@ -8,7 +8,7 @@ but keep the client secret only in Kit settings.
 
 ## Azure Container Apps Express
 
-[aca-express.bicep](aca-express.bicep) deploys the unified GHCR container image
+[main.bicep](main.bicep) deploys the unified GHCR container image
 (`ghcr.io/tkubica12/agent-approval-kit:<tag>`) statelessly to an Azure Container
 Apps Express environment (`environmentMode: 'Express'`, no VNet). Use a separate
 installation for each trust group and follow the same Entra ID `Kit API`,
@@ -41,7 +41,7 @@ or Key Vault parameters (`keyVaultUrl`, `googleClientIdSecretName`,
 
 ```sh
 az deployment group create --subscription "$subscription" --resource-group "$group" \
-  --template-file deploy/aca-express.bicep --parameters "@$privateParameters" \
+  --template-file deploy/main.bicep --parameters "@$privateParameters" \
   --query properties.outputs
 ```
 
@@ -66,23 +66,14 @@ the Kit acquires a token for `https://vault.azure.net/.default` using
 or ambient proxies. `KIT_KEY_VAULT_URL` is accepted only in Azure/Blob mode
 (`KIT_BLOB_URL`), never with local SQLite (`KIT_DB`). Direct environment
 variables (`KIT_GOOGLE_CLIENT_ID`, `KIT_GOOGLE_CLIENT_SECRET`,
-`KIT_VAPID_PRIVATE_KEY`) continue to work unchanged and take precedence when
-set.
+`KIT_VAPID_PRIVATE_KEY`) take precedence when set.
 
 ACA Express does not currently support custom domains natively. Leave `origin`
 empty to use the default Container App HTTPS FQDN, or place your own HTTPS
 reverse proxy / Azure Front Door in front of the Container App and set `origin`
 to that public HTTPS origin (without a trailing slash).
 
-## Azure Functions Flex Consumption
-
-Use a separate installation for each trust group. The template creates a
-Linux Python 3.12 Flex plan and app, a dedicated storage account with anonymous
-access and shared keys disabled, private `releases` and `approvals` containers,
-and a system-assigned identity with Storage Blob Data Owner on that account
-for Functions host storage. Do not reuse this account for consumer data.
-The endpoints use HTTPS and identity-based access, not a VNet private endpoint.
-For isolated networks add network integration and DNS before deployment.
+### Application and registry setup
 
 1. Create a dedicated single-tenant **Kit API** registration accepting v2
    access tokens. Give the protected service a managed identity. Set
@@ -112,48 +103,6 @@ For isolated networks add network integration and DNS before deployment.
    and HTTP bodies to 32 KiB. Both title translations are required. Optional
    `labels` translate field names, never values. Keep the registry small enough
    for an app setting. Set `operations` to `{}` for enrollment only.
-4. Create a private ARM parameters file with `name`, `origin`, `googleClientId`,
-   `googleClientSecret` (prefer a Key Vault parameter reference) and `registry`
-   (an object, not JSON text). Keep all values out of source, build logs and
-   the ZIP. The template stores the Google secret as a protected app setting;
-   restrict app configuration readers. Use the same name and resource group
-   on repeat deployments. Run the following from the repository root with an
-   explicitly selected subscription, existing resource group and approved Python
-   feed. Provisioning requires permission to assign the scoped storage role.
-
-```powershell
-az deployment group create --subscription $subscription --resource-group $group `
-  --template-file deploy\main.bicep --parameters "@$privateParameters" `
-  --query properties.outputs
-```
-
-Use the returned `enrollmentPrincipalId` to complete the consumer allowlist.
-Wait for the storage role to propagate before deploying the code. Set `$name`
-to the Function App name from the parameters file.
-
-```powershell
-python deploy\package.py
-az functionapp deployment source config-zip --subscription $subscription `
-  --resource-group $group --name $name --src dist\approval-kit.zip --build-remote false
-```
-
-The ZIP builder resolves binary wheels for CPython 3.12 Linux x86-64 and
-includes only runtime sources, dependencies and license. Use a Linux-compatible
-Python environment and archive the verified ZIP and its SHA-256 for exact
-redeployment. Direct dependencies are pinned; transitive resolution may change
-between builds. Prebuilt Flex Consumption packages
-(`agent-approval-kit-<tag>-flex-py312-linux-x86_64.zip`) and `SHA256SUMS.txt`
-are published with [GitHub Releases](https://github.com/tkubica12/agent-approval-kit/releases);
-verify the download with `sha256sum -c SHA256SUMS.txt` before deploying with
-`--build-remote false`.
-See [Functions infrastructure guidance](https://learn.microsoft.com/azure/azure-functions/functions-infrastructure-as-code).
-
-For an existing Flex app set `KIT_ORIGIN`, `KIT_GOOGLE_CLIENT_ID`,
-`KIT_GOOGLE_CLIENT_SECRET`, `KIT_BLOB_URL` (container URL without trailing slash)
-and `KIT_CONFIG` (serialized registry). Disable the Functions homepage and
-preserve the root HTTP route. Do not set `KIT_DB` on Azure. Missing settings
-fail closed. Keep callback query strings, cookies, request bodies and
-Authorization headers out of platform, proxy and application logs.
 
 ## Docker and SQLite
 
@@ -197,9 +146,7 @@ The build secret is not baked into the image. Optional runtime settings:
 `KIT_BIND` (default `0.0.0.0`), `KIT_PORT` or `PORT` (default `8080`), and
 `KIT_CLEANUP_INTERVAL_SECONDS` (default `86400` for SQLite, `0` for Blob).
 `GET /healthz` returns `200 {"status": "ok"}` with `Cache-Control: no-store`.
-For a native single-host run, install `requirements-local.txt`, set the same
-environment plus an absolute `KIT_DB` path and run `python -m kit` on an
-isolated host. Waitress listens on port 8080 on all interfaces.
+Waitress listens on port 8080 on all interfaces.
 
 ## Optional Web Push
 
@@ -221,14 +168,11 @@ Omit all three settings for manual codes only. To enable pairing:
 | `KIT_VAPID_SUBJECT` | An operator contact such as `mailto:security@example.org` or an HTTPS origin without a path. This is shared with the push provider. |
 | `KIT_PUSH_ORIGINS` | For Android Chrome: `https://fcm.googleapis.com`. A comma-separated subset of this origin, `https://updates.push.services.mozilla.com` and `https://web.push.apple.com` is supported. No ports, redirects, custom hosts or wildcard domains. |
 
-`deploy/main.bicep` accepts `vapidKeyReference` (an App Service Key Vault
-reference, **not the key**), `vapidSubject` and `pushOrigins`.
-`deploy/aca-express.bicep` accepts either direct `vapidPrivateKey` (stored as a
-Container App secret and passed via `secretRef` to `KIT_VAPID_PRIVATE_KEY`) or
-`keyVaultUrl` + `vapidPrivateKeySecretName` (loaded at runtime via Managed
-Identity), together with `vapidSubject` and `pushOrigins`. Grant the Functions
-or Container App identity read access to that dedicated secret only. Validate
-delivery separately; browser and provider support varies.
+`deploy/main.bicep` accepts either direct `vapidPrivateKey` (stored as a
+Container App secret) or `keyVaultUrl` and `vapidPrivateKeySecretName` (loaded
+at runtime by the managed identity), together with `vapidSubject` and
+`pushOrigins`. Grant the Container App identity read access to that dedicated
+secret only. Validate delivery separately; browser and provider support varies.
 Invalid settings disable notifications, never the manual review requirement.
 
 One browser per owner can be paired for up to 90 days and receives generic
@@ -252,7 +196,7 @@ get a notification. Use the same code manually.
 
 ## Diagnosing sign-in
 
-The Kit writes one-line JSON events at WARNING. Route `FunctionAppLogs` to
+The Kit writes one-line JSON events at WARNING. Route Container Apps console logs to
 a protected Log Analytics workspace, or capture the WSGI process logs. The
 template does not provision a monitoring service. Do not enable unrestricted
 request logging or collect callback URLs. Restrict readers and retention.
@@ -264,9 +208,9 @@ the response page. It travels to the authenticated enrollment endpoint in
 must never authorize a request. A lost cookie can break correlation.
 
 ```kusto
-FunctionAppLogs
-| where TimeGenerated > ago(1h) and Message contains "approval.enrollment"
-| extend e = parse_json(Message)
+ContainerAppConsoleLogs_CL
+| where TimeGenerated > ago(1h) and Log_s contains "approval.enrollment"
+| extend e = parse_json(Log_s)
 | where e.diagnostic_id == "<diagnostic ID>"
 | project TimeGenerated, e.component, e.stage, e.outcome, e.http_status, e.duration_ms
 | order by TimeGenerated asc
@@ -303,13 +247,13 @@ uses a two-second socket timeout. Read-only Blob snapshots use a two-second
 connect and three-second read timeout with no storage pipeline retry backoff. These
 are per-operation limits, not an end-to-end deadline.
 
-With the same `FunctionAppLogs` destination, inspect aggregate WARNING events
+With the same `ContainerAppConsoleLogs_CL` destination, inspect aggregate WARNING events
 without collecting task IDs, codes, URLs, identities or payloads:
 
 ```kusto
-FunctionAppLogs
-| where TimeGenerated > ago(1h) and Message contains "approval.poll"
-| extend e = parse_json(Message)
+ContainerAppConsoleLogs_CL
+| where TimeGenerated > ago(1h) and Log_s contains "approval.poll"
+| extend e = parse_json(Log_s)
 | where e.event == "approval.poll" and e.component == "kit"
 | summarize calls=count(), p95_ms=percentile(tolong(e.duration_ms), 95),
             max_ms=max(tolong(e.duration_ms))
@@ -317,13 +261,11 @@ FunctionAppLogs
      outcome=tostring(e.outcome), status=toint(e.http_status)
 ```
 
-`entry` marks the start of the Functions HTTP handler, before authentication.
 `auth` includes key discovery (`keys_unavailable` on connection failure);
-`read` includes storage authentication and snapshot decoding. Both use
-status zero for internal work. `total` measures the API route and `handler`
-the enclosing Functions invocation including the WSGI bridge. These timings
-overlap; do not add them. Neither measures cold start, queueing before Python
-or delivery back to the consumer. A consumer-side error alone cannot identify
+`read` includes storage authentication and snapshot decoding. Both use status
+zero for internal work. `total` measures the API route. These timings overlap;
+do not add them. They do not measure cold start, queueing before Python or
+delivery back to the consumer. A consumer-side error alone cannot identify
 the failing phase or establish what HTTP status the Kit returned.
 
 ## Diagnosing re-evaluation and app launch
@@ -332,9 +274,9 @@ Use the same aggregation with `approval.evaluate` or `approval.navigation`
 in both event filters. Neither event includes a task, account or session
 identifier. Keep raw HTTP access logging disabled.
 
-* `approval.evaluate`: `auth` and `handler` cover both initial and subsequent
-  evaluations. After an authenticated request presents an approval, the Kit
-  times `reevaluate_read` (one committed snapshot), `reevaluate_check`
+* `approval.evaluate`: `auth` covers both initial and subsequent evaluations.
+  After an authenticated request presents an approval, the Kit times
+  `reevaluate_read` (one committed snapshot), `reevaluate_check`
   (policy, binding and pin), `reevaluate_proof` (WebAuthn and final expiry)
   and `reevaluate_total`. A successful HTTP response may contain a denial:
   check the total outcome, not just the status. No proof is cached.

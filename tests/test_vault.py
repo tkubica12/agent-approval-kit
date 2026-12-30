@@ -523,7 +523,7 @@ class VaultTests(unittest.TestCase):
                 create_app()
             opener.assert_not_called()
 
-        # Key Vault HTTP failure raises Unavailable (which function_app.py catches cleanly).
+        # Key Vault HTTP failure raises Unavailable.
         kv_failure = _azure_env(
             KIT_KEY_VAULT_URL=VAULT_URL,
             KIT_GOOGLE_CLIENT_ID=CLIENT,

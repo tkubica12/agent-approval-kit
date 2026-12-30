@@ -404,17 +404,17 @@ class PushFlow(unittest.TestCase):
         self.assertEqual(self.web.post("/push/confirm", pair_page, credential=json.dumps(
             self.web.auth.credential(ch))).status_code, 403)
 
-    def test_legacy_per_app_devices_ignored_and_cleaned_up(self):
+    def test_invalid_device_records_are_ignored_and_cleaned_up(self):
         self.configure()
         state = self.web.app.extensions["approval_state"]
 
-        def inject_legacy(data):
+        def inject_invalid(data):
             data.setdefault("devices", {})["a" * 64] = dict(
-                id="legacy-id", subscription=self.subscription, lang="en",
+                id="invalid-id", subscription=self.subscription, lang="en",
                 binding="b" * 64, vapid="v", expires=int(time.time()) + 3600)
             return data
 
-        state.store.update("installation", inject_legacy, state._empty())
+        state.store.update("installation", inject_invalid, state._empty())
         self.assertIn('id="subscribe"', self.web.http.get("/").text)
         self.prepare()
         self.transport.assert_not_called()

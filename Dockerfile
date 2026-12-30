@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 FROM python:3.12-slim
 WORKDIR /app
-COPY requirements-sdk.txt requirements-local.txt requirements-container.txt ./
+COPY requirements-sdk.txt requirements.txt ./
 RUN --mount=type=secret,id=pip_config,target=/etc/pip.conf \
-    python -m pip install --no-cache-dir --disable-pip-version-check -r requirements-container.txt \
+    python -m pip install --no-cache-dir --disable-pip-version-check -r requirements.txt \
     && mkdir /data && chown 10001:10001 /data
 COPY approval_kit ./approval_kit
 COPY kit ./kit

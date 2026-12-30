@@ -1,13 +1,15 @@
-"""Application factory shared by container WSGI and Azure Functions."""
+"""Application factory for the container service."""
 
 import logging
 import os
+import time
 
-from flask import Flask, request
+from flask import Flask, g, request
 from werkzeug.exceptions import HTTPException
 
 from approval_kit.proof import Busy, SlowDown, Unavailable, loads
 from .api import routes
+from . import diagnostics
 from .oidc import Google
 from .policy import Policy
 from .push import configured
@@ -42,7 +44,7 @@ def _resolve_vapid_key(vault):
 
 def create_app():
     blob, db = os.getenv("KIT_BLOB_URL"), os.getenv("KIT_DB")
-    if bool(blob) == bool(db) or ((os.getenv("WEBSITE_INSTANCE_ID") or os.getenv("CONTAINER_APP_NAME")) and not blob):
+    if bool(blob) == bool(db) or (os.getenv("CONTAINER_APP_NAME") and not blob):
         raise ValueError("Configure one storage backend; Azure requires Blob storage")
     vault = KeyVault.from_env(azure=bool(blob))
     policy = Policy(os.environ["KIT_ORIGIN"], loads(os.environ["KIT_CONFIG"]), azure=bool(blob))
@@ -61,8 +63,22 @@ def create_app():
     def healthz():
         return {"status": "ok"}
 
+    @app.before_request
+    def start_navigation_timing():
+        g.navigation_timing = {
+            ("GET", "/"): "home",
+            ("GET", "/open"): "open",
+            ("POST", "/open"): "resolve",
+        }.get((request.method, request.path))
+        if g.navigation_timing:
+            g.navigation_started = time.monotonic()
+
     @app.after_request
     def protect(response):
+        if g.get("navigation_timing"):
+            status = response.status_code
+            outcome = "ok" if status in (200, 303) else "rejected" if 400 <= status < 500 else "error"
+            diagnostics.timing("approval.navigation", g.navigation_timing, outcome, g.navigation_started, status)
         response.headers.update({
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer" if request.path == "/callback" else "same-origin",

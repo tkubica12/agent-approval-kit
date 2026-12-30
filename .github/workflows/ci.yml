@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test-and-package:
-    name: Tests and Flex Consumption ZIP
+  test:
+    name: Tests and Bicep validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -36,12 +36,11 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -v
 
-      - name: Build and verify Flex Consumption ZIP
+      - name: Validate Bicep template
         run: |
           set -euo pipefail
-          python deploy/package.py --output dist/approval-kit.zip --checksums dist/SHA256SUMS.txt
-          python deploy/package.py --verify dist/approval-kit.zip --checksums dist/SHA256SUMS.txt
-          (cd dist && sha256sum -c SHA256SUMS.txt)
+          az bicep build --file deploy/main.bicep --stdout > /dev/null
+          az bicep lint --file deploy/main.bicep
 
   docker:
     name: Docker build and smoke test

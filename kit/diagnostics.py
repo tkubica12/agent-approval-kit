@@ -42,8 +42,8 @@ def record(stage, outcome, status=0, *, started=None):
 
 
 TIMINGS = {
-    "approval.poll": ("entry", "auth", "read", "total", "handler"),
-    "approval.evaluate": ("auth", "handler", "reevaluate_read", "reevaluate_check", "reevaluate_proof", "reevaluate_total"),
+    "approval.poll": ("auth", "read", "total"),
+    "approval.evaluate": ("auth", "reevaluate_read", "reevaluate_check", "reevaluate_proof", "reevaluate_total"),
     "approval.navigation": ("home", "open", "resolve", "sync_identity", "sync_headers", "sync_body"),
 }
 
